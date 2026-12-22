@@ -8,7 +8,7 @@ use serde::{
 };
 use serde_json::value::RawValue;
 
-use crate::capability::Declared;
+use crate::capability::{Declared, Visibility};
 
 const FIELD: &str = "supports_search_tool";
 
@@ -56,6 +56,7 @@ impl<'a> Fields<'a> {
 pub struct Entry {
     pub slug: String,
     pub declared: Declared,
+    pub visibility: Visibility,
     /// 待替换的原值范围；字段缺失时为插入点处的空范围
     span: Range<usize>,
 }
@@ -138,6 +139,14 @@ impl Entry {
         if slug.is_empty() {
             return None;
         }
+        let visibility = match fields.unique("visibility") {
+            Ok(Some(value)) => match serde_json::from_str::<String>(value.get()).as_deref() {
+                Ok("list") => Visibility::List,
+                Ok("hide") => Visibility::Hide,
+                _ => Visibility::Other,
+            },
+            _ => Visibility::Other,
+        };
         let end = offset(document, fields.0.last()?.1.get())?.end;
         let (declared, span) = match fields.unique(FIELD) {
             Ok(None) => (Declared::Missing, end..end),
@@ -155,6 +164,7 @@ impl Entry {
         Some(Self {
             slug,
             declared,
+            visibility,
             span,
         })
     }

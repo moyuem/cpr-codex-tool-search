@@ -1,4 +1,5 @@
 mod adaptation;
+mod api_fallback;
 mod boundary;
 mod contract;
 mod identity;

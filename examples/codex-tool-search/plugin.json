@@ -3,12 +3,12 @@
   "publisher": "local",
   "name": "codex-tool-search",
   "displayName": "Codex 工具搜索能力修正",
-  "version": "0.1.0",
-  "description": "依据可信订阅账号的原生 Codex 目录，修正 /v1/models 返回中错误的 supports_search_tool 声明，新模型自动适配",
+  "version": "0.1.1",
+  "description": "依据可信订阅账号的原生 Codex 目录或显式 API 线路策略，修正 /v1/models 返回中错误的 supports_search_tool 声明，新模型自动适配",
   "license": "Apache-2.0",
   "author": "moyue",
   "engines": {
-    "codex-proxy-rs": "=3.68.0-rc.4"
+    "codex-proxy-rs": ">=3.68.0-rc.4, <4.0.0"
   },
   "main": "bin/plugin",
   "runtime": "trustedProcess",
@@ -30,7 +30,7 @@
         "maxLength": 2048,
         "pattern": "^\\s*([^\\s,]+(\\s*,\\s*[^\\s,]+){0,7})?\\s*$",
         "title": "可信来源账号 ID",
-        "description": "能力证据的来源，填写能导出原生 Codex 目录的官方订阅账号 ID，多个用英文逗号分隔，最多 8 个。不要填写中转账号。留空时插件只透传，不修正任何模型"
+        "description": "原生能力证据的来源，填写能导出原生 Codex 目录的官方订阅（OAuth）账号 ID，多个用英文逗号分隔，最多 8 个。不要填写普通 API Key / 中转账号。纯 API Key 接入场景可留空，配合 fallbackMode 或 includedModels 使用"
       },
       "provider": {
         "type": "string",
@@ -47,12 +47,26 @@
         "title": "已确认模型命名空间无歧义",
         "description": "确认通过 /v1/models 对外提供的同名模型都来自上述提供方，不存在其他提供方的同名模型。关闭时插件只透传。HTTP 层看不到每个条目的实际提供方，因此需要由运营者确认"
       },
+      "fallbackMode": {
+        "type": "string",
+        "enum": ["off", "listed_models", "all_models"],
+        "default": "off",
+        "title": "无原生目录证据时的兜底策略",
+        "description": "适用于纯 API Key 接入（无 OAuth 可信来源）或 API 线路包含 OAuth 目录中未列出的模型（如带日期后缀的型号）。off 表示仅依据可信来源与显式允许列表；listed_models 对 visibility 为 list 的常规模型开启（自动跳过 CPR 标记为 hide 的生图、实时语音、TTS 专用模型）；all_models 对所有可见性条目开启。可信来源明确返回 false 或命中禁止列表的模型始终保持原值"
+      },
+      "includedModels": {
+        "type": "string",
+        "default": "",
+        "maxLength": 8192,
+        "title": "显式允许开启的模型",
+        "description": "无可信 OAuth 来源或可信目录未收录该模型时，按此列表开启 supports_search_tool。用英文逗号或换行分隔，支持精确模型 ID 或末尾 * 前缀通配（如 gpt-5.4*）。命中禁止列表或可信来源明确为 false 时仍保持原值"
+      },
       "excludedModels": {
         "type": "string",
         "default": "",
         "maxLength": 8192,
         "title": "禁止修正的模型",
-        "description": "当前线路明确不兼容工具搜索的模型 ID，用英文逗号或换行分隔。命中原名或映射目标时保持宿主原值。通常留空，新模型无需在此登记"
+        "description": "当前线路明确不兼容工具搜索的模型 ID，用英文逗号或换行分隔，支持精确 ID 或末尾 * 前缀通配。命中原名或映射目标时保持宿主原值，优先级高于可信来源、显式允许列表与兜底策略"
       },
       "refreshIntervalSeconds": {
         "type": "integer",

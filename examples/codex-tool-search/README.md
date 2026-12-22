@@ -2,7 +2,7 @@
 
 CPR 插件 `local.codex-tool-search`。它修正 `GET /v1/models` 返回的 Codex 目录中错误的 `supports_search_tool` 声明，让 Codex 客户端能对受影响的模型按需加载 MCP 和 Apps 工具。工具搜索与网页搜索无关，插件不处理后者。
 
-能力依据来自你指定的官方订阅账号的原生目录。上游新增或撤回某个模型的支持后，下一次成功同步会自动生效，不需要维护模型名单、重新打包或重启。
+能力依据优先来自你指定的官方订阅（OAuth）账号原生目录；对于**纯 API Key 接入**（无 OAuth 账号）或 API 线路包含 OAuth 目录未收录的型号（如带日期后缀的快照型号、API 专属型号），可通过 `fallbackMode` 或 `includedModels` 自动适配，无需维护硬编码模型名单、重新打包或重启。
 
 ## 问题从哪来
 
@@ -14,7 +14,7 @@ CPR 插件 `local.codex-tool-search`。它修正 `GET /v1/models` 返回的 Code
 
 | 项目 | 值 |
 | --- | --- |
-| 宿主 | `codex-proxy-rs` `=3.68.0-rc.4`，仅声明实际验证过的版本 |
+| 宿主 | `codex-proxy-rs` `>=3.68.0-rc.4, <4.0.0` |
 | 平台 | Linux x86_64，glibc 2.34 或更高（官方镜像满足） |
 | 协议 | 清单 v2，进程协议 v7，中间件 v6，只挂载 `/v1/models` |
 | SDK 与 CLI | 均固定到 `bba94881d03dd4c0559a30f7bcbe3b5e1573175e` |
@@ -23,9 +23,12 @@ CPR 插件 `local.codex-tool-search`。它修正 `GET /v1/models` 返回的 Code
 
 ## 安装与启用
 
-1. 在“插件管理”上传 `local.codex-tool-search-0.1.0-x86_64-unknown-linux-gnu.tar.gz`，核对摘要后安装。
+1. 在“插件管理”上传 `local.codex-tool-search-0.1.1-x86_64-unknown-linux-gnu.tar.gz`（或从 GitHub Release 安装），核对摘要后安装。
 2. 安装后插件会以默认配置启用，此时**只透传，不修正**。
-3. 填写“可信来源账号 ID”，确认“模型命名空间无歧义”，保存。
+3. 按你的上游账号形态选择以下任一配置方案，并确认 `namespaceConfirmed` 后保存：
+   - **纯 API Key 接入（无 OAuth 账号）**：留空 `trustedAccountIds`，打开 `namespaceConfirmed`，将 `fallbackMode` 设为 `listed_models`（自动为所有常规 `visibility: "list"` 模型开启，并跳过 CPR 标记为 `hide` 的生图/实时语音/TTS 专用模型）；若只想针对部分模型开启，保持 `fallbackMode` 为 `off` 并填写 `includedModels`（支持精确 ID 与末尾 `*` 前缀通配，如 `gpt-5.4*`）。
+   - **OAuth + API Key 混合接入**：填写官方 OAuth 账号 ID 到 `trustedAccountIds`，打开 `namespaceConfirmed`，按需将 `fallbackMode` 设为 `listed_models`（OAuth 目录中明确为 `false` 的模型仍会被否决，OAuth 未收录的常规 API 型号自动走兜底开启）。
+   - **仅严格依据 OAuth 目录**：填写官方 OAuth 账号 ID 到 `trustedAccountIds`，打开 `namespaceConfirmed`，保持 `fallbackMode` 为 `off`。
 4. 用受影响线路的 Client Key 请求 `/v1/models?client_version=<客户端版本>`，与修改前比较。
 5. Codex 客户端会缓存目录，刷新目录并新建会话后再观察工具加载。
 
@@ -47,10 +50,12 @@ HTTP 层看不到每个条目实际由哪个提供方承接，插件只能按完
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `trustedAccountIds` | 空 | 可信账号 ID，英文逗号分隔，最多 8 个。为空时只透传 |
+| `trustedAccountIds` | 空 | 可信 OAuth 账号 ID，英文逗号分隔，最多 8 个。纯 API Key 场景可留空，配合 `fallbackMode` 或 `includedModels` 使用 |
 | `provider` | `openai` | 可信账号必须属于该提供方 |
-| `namespaceConfirmed` | `false` | 见上节。关闭时只透传 |
-| `excludedModels` | 空 | 明确不兼容的模型 ID，命中原名或映射目标时保持原值。通常留空 |
+| `namespaceConfirmed` | `false` | 见上节。关闭时插件始终只透传 |
+| `fallbackMode` | `off` | 无原生目录证据时的兜底策略：`off`（不兜底）、`listed_models`（对 `visibility: "list"` 常规条目开启，自动跳过 `hide` 专用模型）、`all_models`（不区分 `visibility` 开启） |
+| `includedModels` | 空 | 无原生目录证据时显式允许开启的模型 ID，英文逗号或换行分隔，支持精确 ID 或末尾 `*` 前缀通配（如 `gpt-5.4*`） |
+| `excludedModels` | 空 | 明确不兼容的模型 ID，英文逗号或换行分隔，支持精确 ID 或末尾 `*` 前缀通配；命中原名或映射目标时始终保持原值 |
 | `refreshIntervalSeconds` | `900` | 刷新间隔，60 至 86400 |
 | `evidenceTtlSeconds` | `3600` | 证据有效期，60 至 604800，不得小于刷新间隔 |
 | `syncTimeoutMilliseconds` | `3000` | 单次同步超时，200 至 20000 |
@@ -63,8 +68,13 @@ HTTP 层看不到每个条目实际由哪个提供方承接，插件只能按完
 
 1. 已经是 `true`：不动。
 2. 条目异常、ID 重复、字段是字符串或数字，或在 `excludedModels` 中：不动。
-3. 至少一个有效来源为 `true`，且没有来源为 `false`：把 `false`、`null` 或缺失改为 `true`。
-4. 其他情况（冲突、无证据、已撤回、已过期）：保留宿主原值。
+3. 可信来源对映射目标（或原名）明确返回 `false`：保持宿主原值（优先于 `includedModels` 与 `fallbackMode`）。
+4. 至少一个有效可信来源为 `true`，且没有来源为 `false`：把 `false`、`null` 或缺失改为 `true`。
+5. 可信来源无结论（未配置可信来源、可信目录未收录该模型或同步暂不可用）时：
+   - 命中 `includedModels`（原名或映射目标）：改为 `true`；
+   - 或 `fallbackMode` 为 `all_models`：改为 `true`；
+   - 或 `fallbackMode` 为 `listed_models` 且条目 `visibility` 为 `"list"`：改为 `true`；
+   - 其余情况保持宿主原值。
 
 模型 ID 按宿主的全局映射解析别名，遇到循环不处理。插件从不增删模型，也不改其他字段。未修改时返回原始字节；修改后会更新 `Content-Length` 并移除失效的 `ETag` 和摘要头。
 

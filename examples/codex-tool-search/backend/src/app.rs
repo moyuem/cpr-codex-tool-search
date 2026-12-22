@@ -117,6 +117,7 @@ impl Service {
                 candidate(
                     &entry.slug,
                     entry.declared,
+                    entry.visibility,
                     &request.mappings,
                     &self.config.excluded,
                 )
@@ -127,19 +128,25 @@ impl Service {
         if candidates == 0 {
             return None;
         }
-        let evidence = self
-            .synchronizer
-            .evidence(request.config_revision, host)
-            .await;
+        let evidence = if self.config.sources.is_empty() {
+            Vec::new()
+        } else {
+            self.synchronizer
+                .evidence(request.config_revision, host)
+                .await
+        };
         let evidence: Vec<&Evidence> = evidence.iter().map(AsRef::as_ref).collect();
         let corrected = catalog.enable(|entry| {
             candidate(
                 &entry.slug,
                 entry.declared,
+                entry.visibility,
                 &request.mappings,
                 &self.config.excluded,
             )
-            .is_some_and(|candidate| candidate.supported(&evidence))
+            .is_some_and(|candidate| {
+                candidate.supported(&evidence, &self.config.included, self.config.fallback_mode)
+            })
         });
         let count = corrected.as_ref().map_or(0, |(_, count)| *count);
         Event::new("catalog.checked", LogLevel::Debug)

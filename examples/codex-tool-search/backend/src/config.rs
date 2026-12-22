@@ -4,6 +4,8 @@ use std::{collections::BTreeSet, fmt, time::Duration};
 
 use serde::Deserialize;
 
+use crate::capability::{FallbackMode, ModelPattern};
+
 const MAXIMUM_SOURCES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,7 +13,9 @@ pub struct Config {
     pub provider: String,
     pub sources: Vec<String>,
     pub namespace_confirmed: bool,
-    pub excluded: BTreeSet<String>,
+    pub fallback_mode: FallbackMode,
+    pub included: Vec<ModelPattern>,
+    pub excluded: Vec<ModelPattern>,
     pub refresh_interval: Duration,
     pub evidence_ttl: Duration,
     pub sync_timeout: Duration,
@@ -29,11 +33,31 @@ impl fmt::Display for InvalidConfig {
 impl std::error::Error for InvalidConfig {}
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawFallbackMode {
+    Off,
+    ListedModels,
+    AllModels,
+}
+
+impl From<RawFallbackMode> for FallbackMode {
+    fn from(mode: RawFallbackMode) -> Self {
+        match mode {
+            RawFallbackMode::Off => Self::Off,
+            RawFallbackMode::ListedModels => Self::ListedModels,
+            RawFallbackMode::AllModels => Self::AllModels,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Raw {
     trusted_account_ids: String,
     provider: String,
     namespace_confirmed: bool,
+    fallback_mode: RawFallbackMode,
+    included_models: String,
     excluded_models: String,
     refresh_interval_seconds: u64,
     evidence_ttl_seconds: u64,
@@ -49,6 +73,8 @@ impl Default for Raw {
             trusted_account_ids: String::new(),
             provider: "openai".to_owned(),
             namespace_confirmed: false,
+            fallback_mode: RawFallbackMode::Off,
+            included_models: String::new(),
             excluded_models: String::new(),
             refresh_interval_seconds: 900,
             evidence_ttl_seconds: 3600,
@@ -71,6 +97,8 @@ impl Config {
         if sources.len() > MAXIMUM_SOURCES {
             return Err(InvalidConfig("可信来源账号超过上限"));
         }
+        let included = patterns(&raw.included_models)?;
+        let excluded = patterns(&raw.excluded_models)?;
         if !(60..=86_400).contains(&raw.refresh_interval_seconds) {
             return Err(InvalidConfig("刷新间隔超出范围"));
         }
@@ -86,17 +114,22 @@ impl Config {
             provider: provider.to_owned(),
             sources: sources.into_iter().collect(),
             namespace_confirmed: raw.namespace_confirmed,
-            excluded: items(&raw.excluded_models).collect(),
+            fallback_mode: raw.fallback_mode.into(),
+            included,
+            excluded,
             refresh_interval: Duration::from_secs(raw.refresh_interval_seconds),
             evidence_ttl: Duration::from_secs(raw.evidence_ttl_seconds),
             sync_timeout: Duration::from_millis(raw.sync_timeout_milliseconds),
         })
     }
 
-    /// 缺少可信来源或命名空间确认时，插件没有资格改写任何条目
+    /// 未确认命名空间，或既无可信来源也未启用任何 API 线路策略时只透传
     #[must_use]
     pub fn active(&self) -> bool {
-        self.namespace_confirmed && !self.sources.is_empty()
+        self.namespace_confirmed
+            && (!self.sources.is_empty()
+                || !self.included.is_empty()
+                || self.fallback_mode != FallbackMode::Off)
     }
 }
 
@@ -105,4 +138,14 @@ fn items(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::trim)
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
+}
+
+fn patterns(text: &str) -> Result<Vec<ModelPattern>, InvalidConfig> {
+    let mut rules = BTreeSet::new();
+    for item in items(text) {
+        let rule = ModelPattern::parse(&item)
+            .ok_or(InvalidConfig("模型匹配规则仅支持精确标识或末尾通配符"))?;
+        rules.insert(rule);
+    }
+    Ok(rules.into_iter().collect())
 }

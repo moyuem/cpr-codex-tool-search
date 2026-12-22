@@ -28,6 +28,17 @@ pub fn with_value(slug: &str, value: Value) -> Value {
     entry
 }
 
+/// 带 visibility 字段的目录条目，用于模拟 CPR 对 API Key 账号生成的常规/专用模型
+pub fn entry_with_visibility(
+    slug: &str,
+    visibility: &str,
+    declared: impl Into<Option<bool>>,
+) -> Value {
+    let mut entry = entry(slug, declared);
+    entry["visibility"] = json!(visibility);
+    entry
+}
+
 pub fn catalog(entries: impl IntoIterator<Item = Value>) -> Value {
     json!({ "models": entries.into_iter().collect::<Vec<_>>() })
 }
