@@ -1,0 +1,41 @@
+[package]
+name = "codex-proxy-plugin-tool-search"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+autotests = false
+rust-version = "1.99.1"
+
+[[test]]
+name = "tool_search"
+path = "tests/main.rs"
+
+[dependencies]
+gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "bba94881d03dd4c0559a30f7bcbe3b5e1573175e", features = ["io"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.150", features = ["raw_value"] }
+time = { version = "0.3.53", default-features = false, features = ["parsing", "std"] }
+tokio = { version = "1.52.3", default-features = false, features = ["io-std", "macros", "rt", "sync", "time"] }
+url = "2.5.8"
+
+[dev-dependencies]
+time = { version = "0.3.53", default-features = false, features = ["formatting"] }
+tokio = { version = "1.52.3", default-features = false, features = ["io-util", "process", "test-util"] }
+uuid = { version = "1.18.1", features = ["v4"] }
+
+[lints.rust]
+warnings = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = 10 }
+redundant_clone = { level = "deny", priority = 9 }
+needless_collect = { level = "deny", priority = 8 }
+
+[profile.release]
+debug = false
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

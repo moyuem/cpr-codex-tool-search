@@ -1,0 +1,84 @@
+{
+  "manifestVersion": 2,
+  "publisher": "local",
+  "name": "codex-tool-search",
+  "displayName": "Codex 工具搜索能力修正",
+  "version": "0.1.0",
+  "description": "依据可信订阅账号的原生 Codex 目录，修正 /v1/models 返回中错误的 supports_search_tool 声明，新模型自动适配",
+  "license": "Apache-2.0",
+  "author": "moyue",
+  "engines": {
+    "codex-proxy-rs": "=3.68.0-rc.4"
+  },
+  "main": "bin/plugin",
+  "runtime": "trustedProcess",
+  "contributes": {
+    "middleware": {
+      "version": 6,
+      "stages": ["http"],
+      "inputFormats": ["http"],
+      "outputFormats": ["http"],
+      "httpPaths": ["/v1/models"]
+    }
+  },
+  "configurationSchema": {
+    "type": "object",
+    "properties": {
+      "trustedAccountIds": {
+        "type": "string",
+        "default": "",
+        "maxLength": 2048,
+        "pattern": "^\\s*([^\\s,]+(\\s*,\\s*[^\\s,]+){0,7})?\\s*$",
+        "title": "可信来源账号 ID",
+        "description": "能力证据的来源，填写能导出原生 Codex 目录的官方订阅账号 ID，多个用英文逗号分隔，最多 8 个。不要填写中转账号。留空时插件只透传，不修正任何模型"
+      },
+      "provider": {
+        "type": "string",
+        "default": "openai",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[^\\s,]+$",
+        "title": "可信来源所属提供方",
+        "description": "可信账号必须属于该提供方，否则其目录不作为证据"
+      },
+      "namespaceConfirmed": {
+        "type": "boolean",
+        "default": false,
+        "title": "已确认模型命名空间无歧义",
+        "description": "确认通过 /v1/models 对外提供的同名模型都来自上述提供方，不存在其他提供方的同名模型。关闭时插件只透传。HTTP 层看不到每个条目的实际提供方，因此需要由运营者确认"
+      },
+      "excludedModels": {
+        "type": "string",
+        "default": "",
+        "maxLength": 8192,
+        "title": "禁止修正的模型",
+        "description": "当前线路明确不兼容工具搜索的模型 ID，用英文逗号或换行分隔。命中原名或映射目标时保持宿主原值。通常留空，新模型无需在此登记"
+      },
+      "refreshIntervalSeconds": {
+        "type": "integer",
+        "default": 900,
+        "minimum": 60,
+        "maximum": 86400,
+        "title": "刷新间隔（秒）",
+        "description": "距上次成功同步超过该时间后，下一次目录请求触发刷新。每次刷新会让每个可信账号向上游读取一次模型目录，不消耗推理额度"
+      },
+      "evidenceTtlSeconds": {
+        "type": "integer",
+        "default": 3600,
+        "minimum": 60,
+        "maximum": 604800,
+        "title": "证据有效期（秒）",
+        "description": "刷新持续失败时，旧证据最多沿用到该期限，之后恢复宿主原值。不得小于刷新间隔"
+      },
+      "syncTimeoutMilliseconds": {
+        "type": "integer",
+        "default": 3000,
+        "minimum": 200,
+        "maximum": 20000,
+        "title": "单次同步超时（毫秒）",
+        "description": "首次同步或刷新时目录请求最多为此等待的时间。Codex 客户端读取目录的超时较短，不建议设置过大"
+      }
+    },
+    "additionalProperties": false
+  }
+}

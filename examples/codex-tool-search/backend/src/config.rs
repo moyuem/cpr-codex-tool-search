@@ -1,0 +1,108 @@
+//! 实例配置；宿主先按 configurationSchema 校验，这里再校验跨字段约束
+
+use std::{collections::BTreeSet, fmt, time::Duration};
+
+use serde::Deserialize;
+
+const MAXIMUM_SOURCES: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub provider: String,
+    pub sources: Vec<String>,
+    pub namespace_confirmed: bool,
+    pub excluded: BTreeSet<String>,
+    pub refresh_interval: Duration,
+    pub evidence_ttl: Duration,
+    pub sync_timeout: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidConfig(&'static str);
+
+impl fmt::Display for InvalidConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "插件配置无效：{}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidConfig {}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct Raw {
+    trusted_account_ids: String,
+    provider: String,
+    namespace_confirmed: bool,
+    excluded_models: String,
+    refresh_interval_seconds: u64,
+    evidence_ttl_seconds: u64,
+    sync_timeout_milliseconds: u64,
+}
+
+// 依据：每次同步都会让可信账号向上游读取一次目录，宿主自身每小时刷新一次；
+// 15 分钟间隔兼顾新模型生效速度与上游读取次数，1 小时有效期不长于宿主对自身目录的容忍度；
+// 客户端读取目录的超时只有数秒，同步等待必须更短
+impl Default for Raw {
+    fn default() -> Self {
+        Self {
+            trusted_account_ids: String::new(),
+            provider: "openai".to_owned(),
+            namespace_confirmed: false,
+            excluded_models: String::new(),
+            refresh_interval_seconds: 900,
+            evidence_ttl_seconds: 3600,
+            sync_timeout_milliseconds: 3000,
+        }
+    }
+}
+
+impl Config {
+    /// # Errors
+    ///
+    /// 字段类型、范围或跨字段约束不满足时返回错误；错误文本不包含配置值
+    pub fn from_value(value: &serde_json::Value) -> Result<Self, InvalidConfig> {
+        let raw = Raw::deserialize(value).map_err(|_| InvalidConfig("字段或类型不符合清单"))?;
+        let provider = raw.provider.trim();
+        if provider.is_empty() || provider.contains([',', ' ']) {
+            return Err(InvalidConfig("provider 必须是单个提供方标识"));
+        }
+        let sources: BTreeSet<_> = items(&raw.trusted_account_ids).collect();
+        if sources.len() > MAXIMUM_SOURCES {
+            return Err(InvalidConfig("可信来源账号超过上限"));
+        }
+        if !(60..=86_400).contains(&raw.refresh_interval_seconds) {
+            return Err(InvalidConfig("刷新间隔超出范围"));
+        }
+        if !(60..=604_800).contains(&raw.evidence_ttl_seconds)
+            || raw.evidence_ttl_seconds < raw.refresh_interval_seconds
+        {
+            return Err(InvalidConfig("证据有效期超出范围或小于刷新间隔"));
+        }
+        if !(200..=20_000).contains(&raw.sync_timeout_milliseconds) {
+            return Err(InvalidConfig("同步超时超出范围"));
+        }
+        Ok(Self {
+            provider: provider.to_owned(),
+            sources: sources.into_iter().collect(),
+            namespace_confirmed: raw.namespace_confirmed,
+            excluded: items(&raw.excluded_models).collect(),
+            refresh_interval: Duration::from_secs(raw.refresh_interval_seconds),
+            evidence_ttl: Duration::from_secs(raw.evidence_ttl_seconds),
+            sync_timeout: Duration::from_millis(raw.sync_timeout_milliseconds),
+        })
+    }
+
+    /// 缺少可信来源或命名空间确认时，插件没有资格改写任何条目
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.namespace_confirmed && !self.sources.is_empty()
+    }
+}
+
+fn items(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split([',', '\n'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+}

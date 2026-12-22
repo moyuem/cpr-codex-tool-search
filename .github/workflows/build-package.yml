@@ -1,0 +1,109 @@
+name: Build & Release CPR Plugin
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CPR_REV: bba94881d03dd4c0559a30f7bcbe3b5e1573175e
+  MANIFEST: examples/codex-tool-search/backend/Cargo.toml
+  PLUGIN_MANIFEST: examples/codex-tool-search/plugin.json
+  TARGET: x86_64-unknown-linux-gnu
+  RUST_TOOLCHAIN: '1.99.1'
+  RUST_MIN_STACK: '16777216'
+
+jobs:
+  check-and-package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout plugin source
+        uses: actions/checkout@v4
+
+      - name: Verify release tag matches plugin version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          plugin_version="$(jq -r '.version' "$PLUGIN_MANIFEST")"
+          expected_tag="v${plugin_version}"
+          if [ "$REF_NAME" != "$expected_tag" ]; then
+            echo "Tag $REF_NAME does not match plugin.json version $expected_tag" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+          targets: ${{ env.TARGET }}
+
+      - name: Run fmt, clippy, tests, and script syntax check
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path "$MANIFEST" --check
+          cargo clippy --manifest-path "$MANIFEST" --all-targets --all-features --locked -- -D warnings
+          cargo test --manifest-path "$MANIFEST" --locked
+          bash -n scripts/package-codex-tool-search
+
+      - name: Install cpr-plugin CLI
+        run: |
+          set -euo pipefail
+          cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git \
+            --rev "$CPR_REV" codex-proxy-plugin-cli --root .tools
+
+      - name: Package plugin archive
+        run: |
+          set -euo pipefail
+          PLUGIN_CLI="$PWD/.tools/bin/cpr-plugin" bash scripts/package-codex-tool-search "$TARGET"
+
+      - name: Verify checksum and packaged binary
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c ./*.tar.gz.sha256)
+          set -- dist/*.tar.gz
+          test "$#" -eq 1
+          archive="$1"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          tar -xzf "$archive" -C "$tmpdir"
+          CPR_TOOL_SEARCH_TEST_BINARY="$tmpdir/bin/plugin" \
+            cargo test --manifest-path "$MANIFEST" --locked process::
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpr-codex-tool-search-${{ env.TARGET }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+
+  release:
+    needs: check-and-package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: cpr-codex-tool-search-${{ env.TARGET }}
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
