@@ -55,7 +55,9 @@ impl CapturedUsage {
         }
         let cached = self.cached_input_tokens.unwrap_or(0);
         let cache_write = self.cache_write_input_tokens.unwrap_or(0);
-        cached.checked_add(cache_write).is_some_and(|sum| sum <= input)
+        cached
+            .checked_add(cache_write)
+            .is_some_and(|sum| sum <= input)
     }
 }
 
@@ -83,12 +85,17 @@ impl UsageAccumulator {
 
     #[must_use]
     pub fn has_terminal_usage(&self) -> bool {
-        self.captured.as_ref().is_some_and(|usage| usage.terminal && usage.has_tokens())
+        self.captured
+            .as_ref()
+            .is_some_and(|usage| usage.terminal && usage.has_tokens())
     }
 
     #[must_use]
     pub fn snapshot(&self) -> Option<CapturedUsage> {
-        self.captured.as_ref().filter(|usage| usage.has_tokens()).cloned()
+        self.captured
+            .as_ref()
+            .filter(|usage| usage.has_tokens())
+            .cloned()
     }
 
     /// 解析单个完整 SSE 帧（可能含多行 data 与可选 event）
@@ -160,7 +167,9 @@ impl UsageAccumulator {
         };
         parsed.terminal = terminal;
         parsed.service_tier = extract_service_tier(container).or_else(|| {
-            self.captured.as_ref().and_then(|previous| previous.service_tier.clone())
+            self.captured
+                .as_ref()
+                .and_then(|previous| previous.service_tier.clone())
         });
         // 已记录权威终态用量时，不被非终态增量覆盖
         if self.has_terminal_usage() && !terminal {
@@ -172,7 +181,9 @@ impl UsageAccumulator {
     fn observe_anthropic(&mut self, kind: Option<&str>, value: &Value) {
         let usage = match kind {
             Some("message_start") => value.pointer("/message/usage"),
-            _ => value.get("usage").or_else(|| value.pointer("/message/usage")),
+            _ => value
+                .get("usage")
+                .or_else(|| value.pointer("/message/usage")),
         };
         let Some(usage) = usage.filter(|value| value.is_object()) else {
             return;
@@ -291,10 +302,9 @@ fn extract_openai_usage(body: &Value) -> Option<CapturedUsage> {
             })
             .or_else(|| number_field(usage, "reasoning_tokens"))
             .unwrap_or_default();
-    let image_input_tokens =
-        nested_number_field(usage, &["input_tokens_details", "image_tokens"])
-            .or_else(|| nested_number_field(body, &["tool_usage", "image_gen", "input_tokens"]))
-            .unwrap_or_default();
+    let image_input_tokens = nested_number_field(usage, &["input_tokens_details", "image_tokens"])
+        .or_else(|| nested_number_field(body, &["tool_usage", "image_gen", "input_tokens"]))
+        .unwrap_or_default();
     let image_output_tokens =
         nested_number_field(usage, &["output_tokens_details", "image_tokens"])
             .or_else(|| nested_number_field(body, &["tool_usage", "image_gen", "output_tokens"]))

@@ -151,15 +151,18 @@ impl UsageTracker {
         let now = Instant::now();
         let mut state = self.lock();
         state.sweep(now);
-        let entry = state.entries.entry(request_id.to_owned()).or_insert_with(|| {
-            state.order.push_back((request_id.to_owned(), now));
-            TrackedRequest {
-                accumulator: UsageAccumulator::new(protocol),
-                created_at: now,
-                in_flight: 0,
-                done_notify: Arc::new(Notify::new()),
-            }
-        });
+        let entry = state
+            .entries
+            .entry(request_id.to_owned())
+            .or_insert_with(|| {
+                state.order.push_back((request_id.to_owned(), now));
+                TrackedRequest {
+                    accumulator: UsageAccumulator::new(protocol),
+                    created_at: now,
+                    in_flight: 0,
+                    done_notify: Arc::new(Notify::new()),
+                }
+            });
         entry.accumulator.observe_websocket_frame(event_type, raw);
     }
 
@@ -168,7 +171,9 @@ impl UsageTracker {
         if !self.config.usage_recovery_enabled
             || !host_usage_missing(&completed.usage)
             || completed.terminal.outcome == RequestOutcome::Rejected
-            || !self.config.usage_recovery_allows_account(completed.account_id.as_deref())
+            || !self
+                .config
+                .usage_recovery_allows_account(completed.account_id.as_deref())
         {
             self.discard(&completed.request_id);
             return;
@@ -180,8 +185,12 @@ impl UsageTracker {
             return;
         };
         let started = Instant::now();
-        let cost = self.evaluate_cost(completed, &captured, &tokens, host).await;
-        let written = self.write_record(&completed.request_id, tokens, cost, host).await;
+        let cost = self
+            .evaluate_cost(completed, &captured, &tokens, host)
+            .await;
+        let written = self
+            .write_record(&completed.request_id, tokens, cost, host)
+            .await;
         let elapsed = started.elapsed();
         if written {
             Event::new("usage.recovered", LogLevel::Info)
@@ -219,13 +228,18 @@ impl UsageTracker {
             }
             Arc::clone(&entry.done_notify)
         };
-        let limit = host.remaining_budget().map_or(STREAM_SETTLE_WAIT, |remaining| {
-            STREAM_SETTLE_WAIT.min(remaining / 4)
-        });
+        let limit = host
+            .remaining_budget()
+            .map_or(STREAM_SETTLE_WAIT, |remaining| {
+                STREAM_SETTLE_WAIT.min(remaining / 4)
+            });
         if !limit.is_zero() {
             let _ = timeout(limit, wait.notified()).await;
         }
-        self.lock().entries.remove(request_id).and_then(|entry| entry.accumulator.snapshot())
+        self.lock()
+            .entries
+            .remove(request_id)
+            .and_then(|entry| entry.accumulator.snapshot())
     }
 
     async fn evaluate_cost(
@@ -239,7 +253,10 @@ impl UsageTracker {
             return None;
         }
         let provider = completed.provider.as_deref()?;
-        let model = completed.upstream_model.as_deref().or(completed.requested_model.as_deref())?;
+        let model = completed
+            .upstream_model
+            .as_deref()
+            .or(completed.requested_model.as_deref())?;
         let input = EvaluateUsagePricing {
             items: vec![UsagePricingInput {
                 id: completed.request_id.clone(),
@@ -333,7 +350,8 @@ fn host_usage_missing(usage: &RequestUsage) -> bool {
 }
 
 fn service_budget(host: &HostClient) -> Duration {
-    host.remaining_budget().map_or(SERVICE_CALL_TIMEOUT, |remaining| {
-        SERVICE_CALL_TIMEOUT.min(remaining.saturating_sub(Duration::from_millis(200)))
-    })
+    host.remaining_budget()
+        .map_or(SERVICE_CALL_TIMEOUT, |remaining| {
+            SERVICE_CALL_TIMEOUT.min(remaining.saturating_sub(Duration::from_millis(200)))
+        })
 }
