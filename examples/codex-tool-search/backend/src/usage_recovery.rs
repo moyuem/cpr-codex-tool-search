@@ -4,7 +4,7 @@
 //! `pricing.evaluate` 与 `usage.records.write` 补写 Token 和计价，不修改响应流
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -149,20 +149,21 @@ impl UsageTracker {
             return;
         }
         let now = Instant::now();
-        let mut state = self.lock();
-        state.sweep(now);
-        let entry = state
-            .entries
-            .entry(request_id.to_owned())
-            .or_insert_with(|| {
-                state.order.push_back((request_id.to_owned(), now));
-                TrackedRequest {
+        let mut guard = self.lock();
+        guard.sweep(now);
+        let TrackerState { entries, order } = &mut *guard;
+        let entry = match entries.entry(request_id.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                order.push_back((request_id.to_owned(), now));
+                entry.insert(TrackedRequest {
                     accumulator: UsageAccumulator::new(protocol),
                     created_at: now,
                     in_flight: 0,
                     done_notify: Arc::new(Notify::new()),
-                }
-            });
+                })
+            }
+        };
         entry.accumulator.observe_websocket_frame(event_type, raw);
     }
 
