@@ -157,8 +157,8 @@ async fn start_session(configuration: Value) -> (DuplexHarness, Arc<Mutex<MockHo
     write_frame(&mut h_writer, &hello(configuration))
         .await
         .unwrap();
-    let ack = read_frame(&mut h_reader).await.unwrap().unwrap();
-    assert!(matches!(ack.message, Message::HelloAck { .. }));
+    let ready = read_frame(&mut h_reader).await.unwrap();
+    assert!(matches!(ready.message, Message::Ready { .. }));
     let state = Arc::new(Mutex::new(MockHostState::default()));
     (
         SessionHarness {
@@ -243,7 +243,7 @@ where
         let mut response_head = None;
         let mut delivered = Vec::new();
         loop {
-            let frame = read_frame(&mut self.reader).await.unwrap().unwrap();
+            let frame = read_frame(&mut self.reader).await.unwrap();
             match frame.message {
                 Message::Callback {
                     id, method, params, ..
@@ -321,7 +321,8 @@ where
                     let decoded = MiddlewareBodyFrame::decode(&frame.payload).unwrap();
                     delivered.push(decoded.payload);
                 }
-                Message::End { id } if id == call_id => {
+                Message::End { id, error } if id == call_id => {
+                    assert!(error.is_none(), "{error:?}");
                     return (response_head.unwrap(), delivered);
                 }
                 Message::Error { id, error } if id == call_id => {
@@ -367,7 +368,7 @@ where
         .unwrap();
 
         loop {
-            let frame = read_frame(&mut self.reader).await.unwrap().unwrap();
+            let frame = read_frame(&mut self.reader).await.unwrap();
             match frame.message {
                 Message::Callback {
                     id, method, params, ..
