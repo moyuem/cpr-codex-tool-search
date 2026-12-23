@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "publisher": "local",
   "name": "codex-tool-search",
-  "displayName": "Codex 工具搜索能力修正",
-  "version": "0.1.1",
-  "description": "依据可信订阅账号的原生 Codex 目录或显式 API 线路策略，修正 /v1/models 返回中错误的 supports_search_tool 声明，新模型自动适配",
+  "displayName": "Codex 工具搜索修正与用量补写",
+  "version": "0.2.0",
+  "description": "修正 /v1/models 返回中错误的 supports_search_tool 声明，并在 SSE 或流式响应因上游提前结束导致宿主丢失 Token 用量时自动从响应帧补写请求记录与计价",
   "license": "Apache-2.0",
   "author": "moyue",
   "engines": {
@@ -15,10 +15,14 @@
   "contributes": {
     "middleware": {
       "version": 6,
-      "stages": ["http"],
-      "inputFormats": ["http"],
-      "outputFormats": ["http"],
-      "httpPaths": ["/v1/models"]
+      "stages": ["http", "request"],
+      "inputFormats": ["http", "openai", "chat_completions", "anthropic"],
+      "outputFormats": ["http", "openai", "chat_completions", "anthropic"],
+      "httpPaths": ["/v1/models"],
+      "omitBodyAt": ["request"]
+    },
+    "observer": {
+      "version": 2
     }
   },
   "configurationSchema": {
@@ -91,6 +95,25 @@
         "maximum": 20000,
         "title": "单次同步超时（毫秒）",
         "description": "首次同步或刷新时目录请求最多为此等待的时间。Codex 客户端读取目录的超时较短，不建议设置过大"
+      },
+      "usageRecoveryEnabled": {
+        "type": "boolean",
+        "default": true,
+        "title": "启用缺失 Token 用量补写",
+        "description": "通过 request 阶段零正文旁路观察响应流中的 usage，并在请求完成且宿主记录 Token 全为空时自动补写回请求记录。宿主已正常记录 Token 的请求不做任何写入"
+      },
+      "usageRecoveryPricing": {
+        "type": "boolean",
+        "default": true,
+        "title": "补写 Token 时同步试算费用",
+        "description": "补写缺失 Token 时调用宿主 pricing.evaluate 按当前价目试算费用并一并写回；若该模型无法试算，仍会保留并补写 Token"
+      },
+      "usageRecoveryAccountIds": {
+        "type": "string",
+        "default": "",
+        "maxLength": 2048,
+        "title": "用量补写限定账号 ID",
+        "description": "可选，仅对指定上游账号 ID 触发缺失 Token 补写，用英文逗号或换行分隔。留空时对所有缺失 Token 的账号生效"
       }
     },
     "additionalProperties": false

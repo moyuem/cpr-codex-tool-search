@@ -19,6 +19,9 @@ pub struct Config {
     pub refresh_interval: Duration,
     pub evidence_ttl: Duration,
     pub sync_timeout: Duration,
+    pub usage_recovery_enabled: bool,
+    pub usage_recovery_pricing: bool,
+    pub usage_recovery_accounts: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +65,9 @@ struct Raw {
     refresh_interval_seconds: u64,
     evidence_ttl_seconds: u64,
     sync_timeout_milliseconds: u64,
+    usage_recovery_enabled: bool,
+    usage_recovery_pricing: bool,
+    usage_recovery_account_ids: String,
 }
 
 // 依据：每次同步都会让可信账号向上游读取一次目录，宿主自身每小时刷新一次；
@@ -79,6 +85,9 @@ impl Default for Raw {
             refresh_interval_seconds: 900,
             evidence_ttl_seconds: 3600,
             sync_timeout_milliseconds: 3000,
+            usage_recovery_enabled: true,
+            usage_recovery_pricing: true,
+            usage_recovery_account_ids: String::new(),
         }
     }
 }
@@ -120,16 +129,26 @@ impl Config {
             refresh_interval: Duration::from_secs(raw.refresh_interval_seconds),
             evidence_ttl: Duration::from_secs(raw.evidence_ttl_seconds),
             sync_timeout: Duration::from_millis(raw.sync_timeout_milliseconds),
+            usage_recovery_enabled: raw.usage_recovery_enabled,
+            usage_recovery_pricing: raw.usage_recovery_pricing,
+            usage_recovery_accounts: items(&raw.usage_recovery_account_ids).collect(),
         })
     }
 
-    /// 未确认命名空间，或既无可信来源也未启用任何 API 线路策略时只透传
+    /// 未确认命名空间，或既无可信来源也未启用任何 API 线路策略时只透传目录
     #[must_use]
     pub fn active(&self) -> bool {
         self.namespace_confirmed
             && (!self.sources.is_empty()
                 || !self.included.is_empty()
                 || self.fallback_mode != FallbackMode::Off)
+    }
+
+    /// 账号范围留空时对全部账号生效，否则仅匹配配置中的账号标识
+    #[must_use]
+    pub fn usage_recovery_allows_account(&self, account_id: Option<&str>) -> bool {
+        self.usage_recovery_accounts.is_empty()
+            || account_id.is_some_and(|id| self.usage_recovery_accounts.contains(id))
     }
 }
 

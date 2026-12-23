@@ -9,16 +9,20 @@ use gateway_plugin_sdk::{Capability, MANIFEST_VERSION, Stage};
 use serde_json::{Value, json};
 
 #[test]
-fn manifest_declares_only_the_catalog_route() {
+fn manifest_declares_catalog_middleware_and_usage_observer() {
     let manifest = manifest().unwrap();
     assert_eq!(manifest.plugin_id().unwrap(), PLUGIN_ID);
     assert_eq!(manifest.manifest_version, MANIFEST_VERSION);
     assert_eq!(manifest.version.to_string(), env!("CARGO_PKG_VERSION"));
-    assert_eq!(manifest.contributes.len(), 1);
+    assert_eq!(manifest.contributes.len(), 2);
     let middleware = &manifest.contributes[&Capability::Middleware];
     assert_eq!(middleware.version, 6);
-    assert_eq!(middleware.stages, [Stage::Http]);
+    assert_eq!(middleware.stages, [Stage::Http, Stage::Request]);
     assert!(middleware.http_paths.iter().eq(["/v1/models"]));
+    assert!(middleware.omit_body_at.iter().copied().eq([Stage::Request]));
+    let observer = &manifest.contributes[&Capability::Observer];
+    assert_eq!(observer.version, 2);
+    assert_eq!(observer.stages, [Stage::Observation]);
     plugin(Config::from_value(&json!({})).unwrap()).unwrap();
 }
 
@@ -51,6 +55,9 @@ fn invalid_configuration_is_rejected_without_echoing_values() {
         json!({ "includedModels": "secret*mid" }),
         json!({ "includedModels": "secret**" }),
         json!({ "excludedModels": "secret*mid" }),
+        json!({ "usageRecoveryEnabled": "secret" }),
+        json!({ "usageRecoveryPricing": "secret" }),
+        json!({ "usageRecoveryAccountIds": ["secret"] }),
         json!({ "refreshIntervalSeconds": 59 }),
         json!({ "evidenceTtlSeconds": 600 }),
         json!({ "syncTimeoutMilliseconds": 0 }),

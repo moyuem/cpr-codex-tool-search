@@ -49,6 +49,12 @@ impl Event {
     }
 
     #[must_use]
+    pub fn count_u64(mut self, name: &str, value: u64) -> Self {
+        self.fields.insert(name.to_owned(), json!(value));
+        self
+    }
+
+    #[must_use]
     pub fn elapsed(mut self, elapsed: Duration) -> Self {
         let milliseconds = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         self.fields

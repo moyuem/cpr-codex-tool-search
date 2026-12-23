@@ -1,6 +1,9 @@
-# Codex 工具搜索能力修正
+# Codex 工具搜索修正与用量补写
 
-CPR 插件 `local.codex-tool-search`。它修正 `GET /v1/models` 返回的 Codex 目录中错误的 `supports_search_tool` 声明，让 Codex 客户端能对受影响的模型按需加载 MCP 和 Apps 工具。工具搜索与网页搜索无关，插件不处理后者。
+CPR 插件 `local.codex-tool-search`，包含两项相互独立的能力：
+
+1. **Codex 工具搜索能力修正**：修正 `GET /v1/models` 返回的 Codex 目录中错误的 `supports_search_tool` 声明，让 Codex 客户端能对受影响的模型按需加载 MCP 和 Apps 工具（工具搜索与网页搜索无关，插件不处理后者）。
+2. **缺失 Token 用量自动补写**：当部分上游渠道在发送 `response.completed` 后立即关闭 SSE 流（触发 `upstream.eof`）导致宿主丢失已解析的用量、请求记录 Token 全为空且费用为 `unavailable` 时，插件在 `request` 阶段以零请求体开销（`omitBodyAt: ["request"]`）旁路观察响应帧中的 `usage`，并在 `observer` 收到 `request_completed` 终态事件且确认宿主 Token 为空时，通过宿主公开服务 `pricing.evaluate` 与 `usage.records.write` 自动补写 Token 与计算费用。
 
 能力依据优先来自你指定的官方订阅（OAuth）账号原生目录；对于**纯 API Key 接入**（无 OAuth 账号）或 API 线路包含 OAuth 目录未收录的型号（如带日期后缀的快照型号、API 专属型号），可通过 `fallbackMode` 或 `includedModels` 自动适配，无需维护硬编码模型名单、重新打包或重启。
 
@@ -16,16 +19,17 @@ CPR 插件 `local.codex-tool-search`。它修正 `GET /v1/models` 返回的 Code
 | --- | --- |
 | 宿主 | `codex-proxy-rs` `>=3.68.0-rc.4, <4.0.0` |
 | 平台 | Linux x86_64，glibc 2.34 或更高（官方镜像满足） |
-| 协议 | 清单 v2，进程协议 v7，中间件 v6，只挂载 `/v1/models` |
+| 协议 | 清单 v2，进程协议 v7，中间件 v6（`http` 仅挂载 `/v1/models`、`request` 启用 `omitBodyAt`），观察器 v2 |
 | SDK 与 CLI | 均固定到 `bba94881d03dd4c0559a30f7bcbe3b5e1573175e` |
 
 插件以 `trustedProcess` 运行，与网关同权限，没有沙箱。安装前请核对来源和 SHA-256。
 
 ## 安装与启用
 
-1. 在“插件管理”上传 `local.codex-tool-search-0.1.1-x86_64-unknown-linux-gnu.tar.gz`（或从 GitHub Release 安装），核对摘要后安装。
-2. 安装后插件会以默认配置启用，此时**只透传，不修正**。
-3. 按你的上游账号形态选择以下任一配置方案，并确认 `namespaceConfirmed` 后保存：
+1. 在“插件管理”上传 `local.codex-tool-search-0.2.0-x86_64-unknown-linux-gnu.tar.gz`（或从 GitHub Release 安装），核对摘要后安装。
+2. 安装后插件会以默认配置启用：
+   - **缺失 Token 用量补写**默认开启（`usageRecoveryEnabled: true`），对宿主已正常记录 Token 的请求不做任何写入；
+   - **目录修正**默认只透传，直到确认 `namespaceConfirmed` 并选择以下任一配置方案后保存：
    - **纯 API Key 接入（无 OAuth 账号）**：留空 `trustedAccountIds`，打开 `namespaceConfirmed`，将 `fallbackMode` 设为 `listed_models`（自动为所有常规 `visibility: "list"` 模型开启，并跳过 CPR 标记为 `hide` 的生图/实时语音/TTS 专用模型）；若只想针对部分模型开启，保持 `fallbackMode` 为 `off` 并填写 `includedModels`（支持精确 ID 与末尾 `*` 前缀通配，如 `gpt-5.4*`）。
    - **OAuth + API Key 混合接入**：填写官方 OAuth 账号 ID 到 `trustedAccountIds`，打开 `namespaceConfirmed`，按需将 `fallbackMode` 设为 `listed_models`（OAuth 目录中明确为 `false` 的模型仍会被否决，OAuth 未收录的常规 API 型号自动走兜底开启）。
    - **仅严格依据 OAuth 目录**：填写官方 OAuth 账号 ID 到 `trustedAccountIds`，打开 `namespaceConfirmed`，保持 `fallbackMode` 为 `off`。
@@ -59,6 +63,9 @@ HTTP 层看不到每个条目实际由哪个提供方承接，插件只能按完
 | `refreshIntervalSeconds` | `900` | 刷新间隔，60 至 86400 |
 | `evidenceTtlSeconds` | `3600` | 证据有效期，60 至 604800，不得小于刷新间隔 |
 | `syncTimeoutMilliseconds` | `3000` | 单次同步超时，200 至 20000 |
+| `usageRecoveryEnabled` | `true` | 是否启用缺失 Token 用量旁路补写；关闭后 `request` 阶段直接透传，不读取响应帧 |
+| `usageRecoveryPricing` | `true` | 补写 Token 时是否调用宿主 `pricing.evaluate` 同步试算并写回费用 |
+| `usageRecoveryAccountIds` | 空 | 可选，仅对指定上游账号 ID 触发缺失 Token 补写（逗号或换行分隔）；留空表示全部账号 |
 
 默认值的依据：宿主自身约每小时刷新一次目录，15 分钟的间隔能较快跟上新模型，1 小时的有效期不长于宿主对自身目录的容忍度。客户端读取目录只等几秒，同步必须更短。
 
@@ -106,6 +113,8 @@ HTTP 层看不到每个条目实际由哪个提供方承接，插件只能按完
 | `source.stale` | 观测时间超过有效期，检查主机时钟 | `84099c8deffa96e13d293213a41fe5ab6e729308d81a335362ec56bb512a56b9` |
 | `catalog.checked` | 已核对一次目录 | `a89bdf4aeae9ba95b89938ef0c096e13bc58031ae9e3cca4066af4db6782e12f` |
 | `catalog.passthrough` | 响应超过 8 MiB、带尾部头、读取中断或无法解析，已原样交回 | `c13b5ea4711c2fb2a50bffbaf74727aaa76b42bb06995e19484e85d33696e2a1` |
+| `usage.recovered` | 已为缺失 Token 的完成请求补写用量（及可选计价） | `199dd43d440f1192d85ca371c12e130bc96e5ce9c32c3043d2b135a03b3887b5` |
+| `usage.recovery_failed` | 调用宿主 `usage.records.write` 补写失败（已自动重试一次） | `65288963fe0d47d0202b8ff7d07164dfc996dda006e72dcd37fcacef2f8e5580` |
 
 同步正常但某个模型仍为 `false` 时，在管理端导出可信账号的目录，确认其中有该模型且 `supports_search_tool` 为 `true`。
 
@@ -148,6 +157,8 @@ PLUGIN_CLI="$PWD/.tools/bin/cpr-plugin" bash scripts/package-codex-tool-search x
 | `source.rs` | 核对可信账号并读取原生目录 |
 | `sync.rs` | 刷新、过期、退避与并发合并 |
 | `http.rs` | HTTP 会话适配、有界缓冲与原样回放 |
-| `app.rs` | 处理器注册与编排 |
+| `usage_parse.rs` | SSE / JSON / WebSocket 响应帧用量解析，纯函数 |
+| `usage_recovery.rs` | 有界内存用量追踪、`pricing.evaluate` 与 `usage.records.write` 补写编排 |
+| `app.rs` | 多阶段中间件（`http` / `request`）与 `observer` 处理器注册与编排 |
 
 升级宿主版本时，同时更新 SDK、CLI 的固定提交和 `engines`，并重跑全部检查。

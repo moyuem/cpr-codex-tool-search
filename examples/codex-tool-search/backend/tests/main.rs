@@ -9,3 +9,4 @@ mod regression;
 mod session;
 mod sources;
 mod support;
+mod usage_recovery;
