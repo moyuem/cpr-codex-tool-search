@@ -370,7 +370,7 @@ where
                         generation: 1,
                         incarnation: "test-session".to_owned(),
                         stage: Stage::Observation,
-                        timeout_ms: 10_000,
+                        timeout_ms: 2_000,
                         resource_stream: false,
                         resource_scope_id: format!("scope-{call_id}"),
                         request_id: Some(request_id),
