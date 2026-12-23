@@ -576,6 +576,7 @@ async fn recovers_missing_tokens_and_cost_while_preserving_sse_bytes() {
         )
         .await;
 
+    harness.shutdown().await;
     let guard = state.lock().unwrap();
     assert_eq!(guard.pricing_calls.len(), 1);
     assert_eq!(guard.pricing_calls[0].items[0].model, "gpt-5.4");
@@ -606,8 +607,6 @@ async fn recovers_missing_tokens_and_cost_while_preserving_sse_bytes() {
     for secret in ["req-secret-1", "acct-secret-1", "secret-reply-text"] {
         assert!(!logs.contains(secret), "{secret}");
     }
-    drop(guard);
-    harness.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -629,11 +628,10 @@ async fn skips_write_when_host_already_recorded_usage() {
         )
         .await;
 
+    harness.shutdown().await;
     let guard = state.lock().unwrap();
     assert!(guard.pricing_calls.is_empty());
     assert!(guard.write_calls.is_empty());
-    drop(guard);
-    harness.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -657,6 +655,7 @@ async fn still_writes_tokens_when_pricing_is_not_estimable_and_retries_not_found
         )
         .await;
 
+    harness.shutdown().await;
     let guard = state.lock().unwrap();
     assert_eq!(guard.write_calls.len(), 2);
     let UsageRecordChange::Update { tokens, cost, .. } = &guard.write_calls[1].changes[0] else {
@@ -667,8 +666,6 @@ async fn still_writes_tokens_when_pricing_is_not_estimable_and_retries_not_found
         Some(UsageCount(1250))
     );
     assert_eq!(cost, &None);
-    drop(guard);
-    harness.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -748,6 +745,7 @@ async fn account_filter_and_websocket_observation_work_end_to_end() {
         )
         .await;
 
+    harness.shutdown().await;
     let guard = state.lock().unwrap();
     assert!(guard.pricing_calls.is_empty());
     assert_eq!(guard.write_calls.len(), 1);
@@ -757,6 +755,4 @@ async fn account_filter_and_websocket_observation_work_end_to_end() {
     assert_eq!(id, "req-ws");
     assert_eq!(tokens.as_ref().unwrap().total_tokens, Some(UsageCount(690)));
     assert_eq!(cost, &None);
-    drop(guard);
-    harness.shutdown().await;
 }
