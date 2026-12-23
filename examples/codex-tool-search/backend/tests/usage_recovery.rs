@@ -183,7 +183,7 @@ where
         sse_frames: Vec<Vec<u8>>,
     ) -> (MiddlewareResponseHead, Vec<Vec<u8>>) {
         let call_id = self.next_id;
-        self.next_id += 1;
+        self.next_id += 2;
         let head = MiddlewareRequestHead {
             body_omitted: true,
             settings_sources: json!({}),
@@ -355,7 +355,7 @@ where
 
     async fn send_observe(&mut self, event: ObservationEvent, payload: Vec<u8>) {
         let call_id = self.next_id;
-        self.next_id += 1;
+        self.next_id += 2;
         let request_id = event.request_id().to_owned();
         write_frame(
             &mut self.writer,
