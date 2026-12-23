@@ -312,8 +312,28 @@ where
                             .unwrap();
                         }
                     }
+                    "host.middleware.body_close" => {
+                        write_frame(
+                            &mut self.writer,
+                            &Frame::control(Message::Result {
+                                id,
+                                result: json!({}),
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    }
                     other => self.handle_service_or_log(id, other, params).await,
                 },
+                Message::Suspend { .. } | Message::CallbackConsumed { .. } => {}
+                Message::Resume { id, epoch } => {
+                    write_frame(
+                        &mut self.writer,
+                        &Frame::control(Message::Resumed { id, epoch }),
+                    )
+                    .await
+                    .unwrap();
+                }
                 Message::Result { id, result } if id == call_id => {
                     response_head = Some(serde_json::from_value(result).unwrap());
                 }
@@ -328,7 +348,6 @@ where
                 Message::Error { id, error } if id == call_id => {
                     panic!("unexpected request middleware error: {error:?}");
                 }
-                Message::CallbackConsumed { .. } => {}
                 other => panic!("unexpected frame during request call: {other:?}"),
             }
         }
@@ -373,11 +392,19 @@ where
                 Message::Callback {
                     id, method, params, ..
                 } => self.handle_service_or_log(id, &method, params).await,
+                Message::Suspend { .. } | Message::CallbackConsumed { .. } => {}
+                Message::Resume { id, epoch } => {
+                    write_frame(
+                        &mut self.writer,
+                        &Frame::control(Message::Resumed { id, epoch }),
+                    )
+                    .await
+                    .unwrap();
+                }
                 Message::Result { id, .. } if id == call_id => return,
                 Message::Error { id, error } if id == call_id => {
                     panic!("unexpected observer error: {error:?}");
                 }
-                Message::CallbackConsumed { .. } => {}
                 other => panic!("unexpected frame during observe call: {other:?}"),
             }
         }
