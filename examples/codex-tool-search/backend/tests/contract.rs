@@ -16,7 +16,7 @@ fn manifest_declares_catalog_middleware_and_usage_observer() {
     assert_eq!(manifest.version.to_string(), env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest.contributes.len(), 2);
     let middleware = &manifest.contributes[&Capability::Middleware];
-    assert_eq!(middleware.version, 6);
+    assert_eq!(middleware.version, 7);
     assert_eq!(middleware.stages, [Stage::Http, Stage::Request]);
     assert!(middleware.http_paths.iter().eq(["/v1/models"]));
     assert!(middleware.omit_body_at.iter().copied().eq([Stage::Request]));

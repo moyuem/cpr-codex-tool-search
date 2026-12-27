@@ -12,10 +12,10 @@ use gateway_plugin_sdk::{
     CallContext, ErrorCode, Frame, Message, PluginFault, SendState, Stage,
     call::{
         middleware::{
-            HANDLE_METHOD, MiddlewareBodyFrame, MiddlewareBodyFraming, MiddlewareBodyHandle,
-            MiddlewareBodyRead, MiddlewareBodyReadResult, MiddlewareMount, MiddlewareNextResponse,
-            MiddlewareRequestHead, MiddlewareResponseBody, MiddlewareResponseHead,
-            MiddlewareTransport,
+            AccountRelation, HANDLE_METHOD, MiddlewareBodyFrame, MiddlewareBodyFraming,
+            MiddlewareBodyHandle, MiddlewareBodyRead, MiddlewareBodyReadResult, MiddlewareMount,
+            MiddlewareNextResponse, MiddlewareRequestHead, MiddlewareResponseBody,
+            MiddlewareResponseHead, MiddlewareTransport,
         },
         observation::{
             Event as ObservationEvent, RequestCompleted, RequestCost, RequestCostSource,
@@ -200,6 +200,7 @@ where
             provider: None,
             model: None,
             account_id: None,
+            account_relation: AccountRelation::Unknown,
             headers: Vec::new(),
         };
         write_frame(

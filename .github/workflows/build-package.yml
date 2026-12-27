@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  CPR_REV: bba94881d03dd4c0559a30f7bcbe3b5e1573175e
+  CPR_REV: b55c84cc09514687134e5ab42fb395e0614f6346
   MANIFEST: examples/codex-tool-search/backend/Cargo.toml
   PLUGIN_MANIFEST: examples/codex-tool-search/plugin.json
   TARGET: x86_64-unknown-linux-gnu

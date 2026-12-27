@@ -28,7 +28,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "codex-proxy-plugin-tool-search"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gateway-plugin-sdk",
  "serde",
@@ -102,7 +102,7 @@ dependencies = [
 [[package]]
 name = "gateway-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=bba94881d03dd4c0559a30f7bcbe3b5e1573175e#bba94881d03dd4c0559a30f7bcbe3b5e1573175e"
+source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=b55c84cc09514687134e5ab42fb395e0614f6346#b55c84cc09514687134e5ab42fb395e0614f6346"
 dependencies = [
  "base64",
  "semver",
