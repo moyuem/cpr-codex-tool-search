@@ -17,16 +17,16 @@ CPR 插件 `local.codex-tool-search`，包含两项相互独立的能力：
 
 | 项目 | 值 |
 | --- | --- |
-| 宿主 | `codex-proxy-rs` `>=3.70.0-rc.3, <4.0.0` |
+| 宿主 | `codex-proxy-rs` `>=3.70.0, <4.0.0` |
 | 平台 | Linux x86_64，glibc 2.34 或更高（官方镜像满足） |
-| 协议 | 清单 v2，进程协议 v7，中间件 v7（`http` 仅挂载 `/v1/models`、`request` 启用 `omitBodyAt`），观察器 v2 |
-| SDK 与 CLI | 均固定到 `b55c84cc09514687134e5ab42fb395e0614f6346` |
+| 协议 | 清单 v2，进程协议 v9，中间件 v7（`http` 仅挂载 `/v1/models`、`request` 启用 `omitBodyAt`），观察器 v2 |
+| SDK 与 CLI | 均固定到 `e110812fe1b6726459ce709ec11e7cb4f59c9643` |
 
 插件以 `trustedProcess` 运行，与网关同权限，没有沙箱。安装前请核对来源和 SHA-256。
 
 ## 安装与启用
 
-1. 在“插件管理”上传 `local.codex-tool-search-0.2.1-x86_64-unknown-linux-gnu.tar.gz`（或从 GitHub Release 安装），核对摘要后安装。
+1. 在“插件管理”上传 `local.codex-tool-search-0.2.2-x86_64-unknown-linux-gnu.tar.gz`（或从 GitHub Release 安装），核对摘要后安装。
 2. 安装后插件会以默认配置启用：
    - **缺失 Token 用量补写**默认开启（`usageRecoveryEnabled: true`），对宿主已正常记录 Token 的请求不做任何写入；
    - **目录修正**默认只透传，直到确认 `namespaceConfirmed` 并选择以下任一配置方案后保存：
@@ -142,7 +142,7 @@ cargo clippy --manifest-path "$manifest" --all-targets --all-features --locked -
 cargo test --manifest-path "$manifest" --locked
 bash -n scripts/package-codex-tool-search
 cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git \
-  --rev b55c84cc09514687134e5ab42fb395e0614f6346 codex-proxy-plugin-cli --root .tools
+  --rev e110812fe1b6726459ce709ec11e7cb4f59c9643 codex-proxy-plugin-cli --root .tools
 PLUGIN_CLI="$PWD/.tools/bin/cpr-plugin" bash scripts/package-codex-tool-search x86_64-unknown-linux-gnu
 ```
 

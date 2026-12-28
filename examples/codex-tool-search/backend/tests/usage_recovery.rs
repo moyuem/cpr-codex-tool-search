@@ -243,6 +243,7 @@ where
         let mut source_id = 0_u64;
         let mut response_head = None;
         let mut delivered = Vec::new();
+        let mut pending_event = Vec::new();
         loop {
             let frame = read_frame(&mut self.reader).await.unwrap();
             match frame.message {
@@ -338,11 +339,16 @@ where
                 Message::Result { id, result } if id == call_id => {
                     response_head = Some(serde_json::from_value(result).unwrap());
                 }
-                Message::Stream { id, .. } if id == call_id => {
-                    let decoded = MiddlewareBodyFrame::decode(&frame.payload).unwrap();
-                    delivered.push(decoded.payload);
+                Message::Stream { id, more, .. } if id == call_id => {
+                    pending_event.extend_from_slice(&frame.payload);
+                    if !more {
+                        let event = std::mem::take(&mut pending_event);
+                        let decoded = MiddlewareBodyFrame::decode(&event).unwrap();
+                        delivered.push(decoded.payload);
+                    }
                 }
                 Message::End { id, error } if id == call_id => {
+                    assert!(pending_event.is_empty());
                     assert!(error.is_none(), "{error:?}");
                     return (response_head.unwrap(), delivered);
                 }

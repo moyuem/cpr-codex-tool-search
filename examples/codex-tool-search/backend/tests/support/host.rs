@@ -196,6 +196,7 @@ struct ActiveCall {
     next_handle: Option<String>,
     response: Option<wire::Response>,
     payload: Vec<u8>,
+    pending_event: Vec<u8>,
     frames: Vec<BodyFrame>,
     sequence: u64,
     next_calls: usize,
@@ -289,6 +290,7 @@ impl<W: AsyncWrite + Unpin> Peer<W> {
                 next_handle: None,
                 response: None,
                 payload: Vec::new(),
+                pending_event: Vec::new(),
                 frames: Vec::new(),
                 sequence: 0,
                 next_calls: 0,
@@ -356,22 +358,27 @@ impl<W: AsyncWrite + Unpin> Peer<W> {
                     call.payload = frame.payload;
                 }
             }
-            Message::Stream { id, sequence } => {
+            Message::Stream { id, sequence, more } => {
                 let length = u32::try_from(frame.payload.len()).unwrap();
                 let Some(call) = self.calls.get_mut(&id) else {
                     return;
                 };
                 let expected = call.sequence;
                 call.sequence = sequence + 1;
-                match frame.payload.split_first() {
-                    Some((0, data)) if !data.is_empty() => {
-                        call.frames.push(BodyFrame::Data(data.to_vec()));
+                call.pending_event.extend_from_slice(&frame.payload);
+                if !more {
+                    let event = std::mem::take(&mut call.pending_event);
+                    match event.split_first() {
+                        Some((0, data)) if !data.is_empty() => {
+                            call.frames.push(BodyFrame::Data(data.to_vec()));
+                        }
+                        Some((1, data)) => {
+                            let headers: Vec<MiddlewareHeader> =
+                                serde_json::from_slice(data).unwrap();
+                            call.frames.push(BodyFrame::Trailers(decode(&headers)));
+                        }
+                        _ => self.violation("正文流帧编码无效"),
                     }
-                    Some((1, data)) => {
-                        let headers: Vec<MiddlewareHeader> = serde_json::from_slice(data).unwrap();
-                        call.frames.push(BodyFrame::Trailers(decode(&headers)));
-                    }
-                    _ => self.violation("正文流帧编码无效"),
                 }
                 if sequence != expected && sequence != expected + 1 {
                     self.violation("正文流序号不连续");
