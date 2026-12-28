@@ -8,5 +8,6 @@ mod refresh;
 mod regression;
 mod session;
 mod sources;
+mod sticky_cache;
 mod support;
 mod usage_recovery;

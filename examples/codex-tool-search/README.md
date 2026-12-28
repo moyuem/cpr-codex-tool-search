@@ -1,9 +1,10 @@
-# Codex 工具搜索修正与用量补写
+# Codex 工具搜索修正、用量补写与粘性缓存键补齐
 
-CPR 插件 `local.codex-tool-search`，包含两项相互独立的能力：
+CPR 插件 `local.codex-tool-search`，包含三项相互独立的能力：
 
 1. **Codex 工具搜索能力修正**：修正 `GET /v1/models` 返回的 Codex 目录中错误的 `supports_search_tool` 声明，让 Codex 客户端能对受影响的模型按需加载 MCP 和 Apps 工具（工具搜索与网页搜索无关，插件不处理后者）。
 2. **缺失 Token 用量自动补写**：当部分上游渠道在发送 `response.completed` 后立即关闭 SSE 流（触发 `upstream.eof`）导致宿主丢失已解析的用量、请求记录 Token 全为空且费用为 `unavailable` 时，插件在 `request` 阶段以零请求体开销（`omitBodyAt: ["request"]`）旁路观察响应帧中的 `usage`，并在 `observer` 收到 `request_completed` 终态事件且确认宿主 Token 为空时，通过宿主公开服务 `pricing.evaluate` 与 `usage.records.write` 自动补写 Token 与计算费用。
+3. **出站粘性缓存键自动补齐（默认关闭）**：在 `outbound` 阶段为缺失 `prompt_cache_key` / `session-id` / `thread-id` 的 Responses API HTTP `POST` 请求提取既有标识并镜像补齐，或基于调用方隔离域与稳定会话前缀派生确定性 UUIDv5 键，减少无会话标识客户端访问多号池上游中转站时的缓存未命中。
 
 能力依据优先来自你指定的官方订阅（OAuth）账号原生目录；对于**纯 API Key 接入**（无 OAuth 账号）或 API 线路包含 OAuth 目录未收录的型号（如带日期后缀的快照型号、API 专属型号），可通过 `fallbackMode` 或 `includedModels` 自动适配，无需维护硬编码模型名单、重新打包或重启。
 
@@ -19,16 +20,17 @@ CPR 插件 `local.codex-tool-search`，包含两项相互独立的能力：
 | --- | --- |
 | 宿主 | `codex-proxy-rs` `>=3.70.0, <4.0.0` |
 | 平台 | Linux x86_64，glibc 2.34 或更高（官方镜像满足） |
-| 协议 | 清单 v2，进程协议 v9，中间件 v7（`http` 仅挂载 `/v1/models`、`request` 启用 `omitBodyAt`），观察器 v2 |
+| 协议 | 清单 v2，进程协议 v9，中间件 v7（`http` 仅挂载 `/v1/models`、`request` 启用 `omitBodyAt`、`outbound` 仅在开启粘性缓存补齐时处理），观察器 v2 |
 | SDK 与 CLI | 均固定到 `e110812fe1b6726459ce709ec11e7cb4f59c9643` |
 
 插件以 `trustedProcess` 运行，与网关同权限，没有沙箱。安装前请核对来源和 SHA-256。
 
 ## 安装与启用
 
-1. 在“插件管理”上传 `local.codex-tool-search-0.2.2-x86_64-unknown-linux-gnu.tar.gz`（或从 GitHub Release 安装），核对摘要后安装。
+1. 在“插件管理”上传 `local.codex-tool-search-0.3.0-x86_64-unknown-linux-gnu.tar.gz`（或从 GitHub Release 安装），核对摘要后安装。
 2. 安装后插件会以默认配置启用：
    - **缺失 Token 用量补写**默认开启（`usageRecoveryEnabled: true`），对宿主已正常记录 Token 的请求不做任何写入；
+   - **出站粘性缓存键自动补齐**默认关闭（`stickyCacheEnabled: false`），升级零意外；需开启时建议先在 `stickyCacheAccountIds` 限定单个测试账号验证；
    - **目录修正**默认只透传，直到确认 `namespaceConfirmed` 并选择以下任一配置方案后保存：
    - **纯 API Key 接入（无 OAuth 账号）**：留空 `trustedAccountIds`，打开 `namespaceConfirmed`，将 `fallbackMode` 设为 `listed_models`（自动为所有常规 `visibility: "list"` 模型开启，并跳过 CPR 标记为 `hide` 的生图/实时语音/TTS 专用模型）；若只想针对部分模型开启，保持 `fallbackMode` 为 `off` 并填写 `includedModels`（支持精确 ID 与末尾 `*` 前缀通配，如 `gpt-5.4*`）。
    - **OAuth + API Key 混合接入**：填写官方 OAuth 账号 ID 到 `trustedAccountIds`，打开 `namespaceConfirmed`，按需将 `fallbackMode` 设为 `listed_models`（OAuth 目录中明确为 `false` 的模型仍会被否决，OAuth 未收录的常规 API 型号自动走兜底开启）。
@@ -66,8 +68,28 @@ HTTP 层看不到每个条目实际由哪个提供方承接，插件只能按完
 | `usageRecoveryEnabled` | `true` | 是否启用缺失 Token 用量旁路补写；关闭后 `request` 阶段直接透传，不读取响应帧 |
 | `usageRecoveryPricing` | `true` | 补写 Token 时是否调用宿主 `pricing.evaluate` 同步试算并写回费用 |
 | `usageRecoveryAccountIds` | 空 | 可选，仅对指定上游账号 ID 触发缺失 Token 补写（逗号或换行分隔）；留空表示全部账号 |
+| `stickyCacheEnabled` | `false` | 出站粘性缓存键自动补齐总开关；关闭时 `outbound` 阶段直接透传，不解析或修改正文 |
+| `stickyCacheAccountIds` | 空 | 可选，逗号或换行分隔的上游账号 ID 白名单；留空时对全部 HTTP 上游账号生效 |
+| `stickyCacheInjectBodyKey` | `true` | Responses API JSON 请求体缺失、为 `null` 或为空白的 `prompt_cache_key` 时自动写入；已有非空值绝不覆盖 |
+| `stickyCacheInjectSessionHeader` | `true` | 出站请求头缺失非空 `session-id` 时自动写入；已有非空值绝不覆盖 |
+| `stickyCacheMirrorThreadHeader` | `true` | 出站请求头缺失非空 `thread-id` 且已有或已派生会话键时同步写入 |
+| `stickyCacheExtraHeaders` | 空 | 可选，逗号或换行分隔的小写额外镜像头名（`[a-z0-9_-]`，最多 8 个，禁止受保护请求头，如 `session_id,conversation_id,x-session-id`）；仅目标头缺失时补齐 |
 
 默认值的依据：宿主自身约每小时刷新一次目录，15 分钟的间隔能较快跟上新模型，1 小时的有效期不长于宿主对自身目录的容忍度。客户端读取目录只等几秒，同步必须更短。
+
+## 粘性缓存键补齐与能力边界
+
+开启 `stickyCacheEnabled` 后，插件在 `outbound` 阶段仅处理命中账号白名单、目标为 HTTP `POST` 且路径归一化后匹配 `/responses`（兼容带或不带 `/v1` 前缀）的出站请求：
+
+1. **优先保留并镜像既有标识**：依次查找正文顶层 `prompt_cache_key` → 请求头 `session-id` → 别名头（`session_id`、`conversation_id`、`x-session-id`、`thread-id`）→ `client_metadata.session_id` / `metadata.session_id`。命中时不覆盖原有非空字段或请求头，仅镜像补齐缺失的目标字段/头；若既有标识含换行或控制字符，镜像进头时改用其 SHA-256 派生的安全 UUIDv5。
+2. **缺失时派生确定性 UUIDv5**：当上述来源全部缺失时，以固定域标签 + 调用方隔离域（`client_key_id`，缺失时退化为 `authorization` 头 SHA-256 摘要）+ `account_id` + `model` + 稳定前缀（`instructions` 与首条 `role == "user"` 文本，各上限 8192 字节）计算确定性 36 位小写 UUIDv5，不引入易变字段，多轮对话保持不变。
+3. **保守透传**：遇到 WebSocket、`GET`、非 `/responses` 路径、非 JSON、`> 8 MiB`、解析失败、非空 `previous_response_id`、无调用方隔离标识或无稳定文本锚点时原样透传；遇到 `gzip` / `br` / `zstd` 等压缩正文时绝不破坏压缩字节，仅当请求头已携带可镜像标识时补齐缺失头；改写正文后同步更新既有 `Content-Length` 并移除失效的 `Content-MD5` / `Digest` 头。
+
+**能力边界与验收提示**：
+- 本功能仅解决「客户端未传会话/缓存粘性标识」导致的缓存未命中，并支持按上游中转站习惯镜像额外粘性头；
+- **无法突破**中转站自身对 `cached_input_tokens` 的比例封顶；
+- **无法阻止**忽略粘性标识、强行在内部轮询切号的中转站掉缓存；
+- 对于同时缺失 `prompt_cache_key` 与 `stream: false` 的客户端，启用后应先在单个测试账号上通过多轮请求（≥3 轮、长输入）核对上游请求头与缓存命中率，并以 `stream: true` 对照排除中转站非流式通道本身不保缓存的情况。
 
 ## 判定规则
 
@@ -96,7 +118,7 @@ HTTP 层看不到每个条目实际由哪个提供方承接，插件只能按完
 
 ## 排障
 
-宿主不展示插件的标准错误，并且只记录事件名的 SHA-256。在宿主日志中按 `gateway_plugin` 目标查找下表的值。`catalog.checked` 为 debug 级别。
+宿主不展示插件的标准错误，并且只记录事件名的 SHA-256。在宿主日志中按 `gateway_plugin` 目标查找下表的值。`catalog.checked`、`sticky_cache.applied` 与 `sticky_cache.skipped` 为 debug 级别。
 
 | 事件 | 含义与处理 | `event` 的值 |
 | --- | --- | --- |
@@ -115,12 +137,15 @@ HTTP 层看不到每个条目实际由哪个提供方承接，插件只能按完
 | `catalog.passthrough` | 响应超过 8 MiB、带尾部头、读取中断或无法解析，已原样交回 | `c13b5ea4711c2fb2a50bffbaf74727aaa76b42bb06995e19484e85d33696e2a1` |
 | `usage.recovered` | 已为缺失 Token 的完成请求补写用量（及可选计价） | `199dd43d440f1192d85ca371c12e130bc96e5ce9c32c3043d2b135a03b3887b5` |
 | `usage.recovery_failed` | 调用宿主 `usage.records.write` 补写失败（已自动重试一次） | `65288963fe0d47d0202b8ff7d07164dfc996dda006e72dcd37fcacef2f8e5580` |
+| `sticky_cache.applied` | 已为出站 Responses 请求补齐粘性缓存键或会话请求头（仅记录脱敏布尔/计数与耗时） | `ac68459db2266a2778687ed2bd12bfce016e934647484b755aec4170cfbce5a9` |
+| `sticky_cache.skipped` | 出站请求按保守规则跳过（如 `already_present`、`compressed`、`oversize`、`previous_response_id`、`no_anchor`） | `e4e2d890094f7e2f66afa69d4e7752a4696f95cc7743e121098df9464364efa6` |
+| `sticky_cache.passthrough` | 出站 JSON 正文解析失败，已原样保留正文放行 | `99f0b136c140f58caf5bfe3dceb6f14e169eac85ffa8ed858478df5229a28e51` |
 
 同步正常但某个模型仍为 `false` 时，在管理端导出可信账号的目录，确认其中有该模型且 `supports_search_tool` 为 `true`。
 
 ## 停用与回退
 
-在“插件管理”停用即可，新请求立即恢复宿主原始目录。插件没有持久化数据，也不改账号、路由或宿主设置。临时停止修正也可以清空 `trustedAccountIds`。客户端需刷新目录并新建会话。
+在“插件管理”停用即可，新请求立即恢复宿主原始目录。插件没有持久化数据，也不改账号、路由或宿主设置。临时停止目录修正可清空 `trustedAccountIds`，临时停止粘性缓存键补齐只需关闭 `stickyCacheEnabled`。客户端需刷新目录并新建会话。
 
 ## 已知限制
 
@@ -128,6 +153,7 @@ HTTP 层看不到每个条目实际由哪个提供方承接，插件只能按完
 - 排在本插件之后的中间件仍可能改写目录。
 - 经 Sub2API 访问时，它可能自行合成目录，须与 CPR 直连分开验证。
 - 目录字段变为 `true` 只说明客户端可以使用工具搜索，不等于已经节省 Token。
+- 粘性缓存键补齐执行在选号后的 `outbound` 阶段，仅作用于发往上游中转站的请求，不改变 CPR 自身 `scheduler` 的选号结果。
 
 ## 开发
 
@@ -159,6 +185,8 @@ PLUGIN_CLI="$PWD/.tools/bin/cpr-plugin" bash scripts/package-codex-tool-search x
 | `http.rs` | HTTP 会话适配、有界缓冲与原样回放 |
 | `usage_parse.rs` | SSE / JSON / WebSocket 响应帧用量解析，纯函数 |
 | `usage_recovery.rs` | 有界内存用量追踪、`pricing.evaluate` 与 `usage.records.write` 补写编排 |
-| `app.rs` | 多阶段中间件（`http` / `request`）与 `observer` 处理器注册与编排 |
+| `sticky_cache_key.rs` | 粘性缓存键既有标识提取、确定性 UUIDv5 派生与正文最小化注入，纯函数 |
+| `sticky_cache.rs` | `outbound` 阶段资格守卫、头镜像、长度更新与脱敏诊断 |
+| `app.rs` | 多阶段中间件（`http` / `request` / `outbound`）与 `observer` 处理器注册与编排 |
 
 升级宿主版本时，同时更新 SDK、CLI 的固定提交和 `engines`，并重跑全部检查。

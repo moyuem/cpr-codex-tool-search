@@ -3,8 +3,8 @@
   "publisher": "local",
   "name": "codex-tool-search",
   "displayName": "Codex 工具搜索修正与用量补写",
-  "version": "0.2.2",
-  "description": "修正 /v1/models 返回中错误的 supports_search_tool 声明，并在 SSE 或流式响应因上游提前结束导致宿主丢失 Token 用量时自动从响应帧补写请求记录与计价",
+  "version": "0.3.0",
+  "description": "修正 /v1/models 返回中错误的 supports_search_tool 声明，自动补写流式响应缺失的 Token 用量与计价，并按需为出站 Responses 请求补齐粘性缓存键与会话头",
   "license": "Apache-2.0",
   "author": "moyue",
   "engines": {
@@ -15,7 +15,7 @@
   "contributes": {
     "middleware": {
       "version": 7,
-      "stages": ["http", "request"],
+      "stages": ["http", "request", "outbound"],
       "inputFormats": ["http", "openai", "chat_completions", "anthropic"],
       "outputFormats": ["http", "openai", "chat_completions", "anthropic"],
       "httpPaths": ["/v1/models"],
@@ -114,6 +114,44 @@
         "maxLength": 2048,
         "title": "用量补写限定账号 ID",
         "description": "可选，仅对指定上游账号 ID 触发缺失 Token 补写，用英文逗号或换行分隔。留空时对所有缺失 Token 的账号生效"
+      },
+      "stickyCacheEnabled": {
+        "type": "boolean",
+        "default": false,
+        "title": "启用出站粘性缓存键自动补齐",
+        "description": "总开关。开启后在 outbound 阶段对发往 Responses 端点的出站 HTTP POST 请求补齐缺失的 prompt_cache_key 与会话请求头；关闭时直接透传，不解析或修改出站正文"
+      },
+      "stickyCacheAccountIds": {
+        "type": "string",
+        "default": "",
+        "maxLength": 2048,
+        "title": "粘性缓存补齐限定账号 ID",
+        "description": "可选，英文逗号或换行分隔的上游账号 ID 白名单。建议先限定单个测试账号验证；留空时对全部 HTTP 上游账号生效"
+      },
+      "stickyCacheInjectBodyKey": {
+        "type": "boolean",
+        "default": true,
+        "title": "缺失时补写正文 prompt_cache_key",
+        "description": "当 Responses API JSON 请求体缺失、为 null 或为空白的 prompt_cache_key 时，自动写入既有或派生的粘性缓存键；已存在非空值时绝不覆盖"
+      },
+      "stickyCacheInjectSessionHeader": {
+        "type": "boolean",
+        "default": true,
+        "title": "缺失时补写 session-id 请求头",
+        "description": "当出站请求头缺失非空 session-id 时自动补齐；已存在非空值时绝不覆盖"
+      },
+      "stickyCacheMirrorThreadHeader": {
+        "type": "boolean",
+        "default": true,
+        "title": "缺失时镜像补写 thread-id 请求头",
+        "description": "当出站请求头缺失非空 thread-id 且已有或已派生会话键时，同步写入 thread-id；已存在非空值时绝不覆盖"
+      },
+      "stickyCacheExtraHeaders": {
+        "type": "string",
+        "default": "",
+        "maxLength": 512,
+        "title": "额外镜像的粘性请求头",
+        "description": "可选，英文逗号或换行分隔的小写请求头名称（如 session_id,conversation_id,x-session-id,prompt-cache-key），仅允许 [a-z0-9_-]、最多 8 个且禁止受保护请求头。仅在目标头缺失时镜像补齐"
       }
     },
     "additionalProperties": false

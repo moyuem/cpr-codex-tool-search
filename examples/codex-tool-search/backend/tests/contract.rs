@@ -14,10 +14,14 @@ fn manifest_declares_catalog_middleware_and_usage_observer() {
     assert_eq!(manifest.plugin_id().unwrap(), PLUGIN_ID);
     assert_eq!(manifest.manifest_version, MANIFEST_VERSION);
     assert_eq!(manifest.version.to_string(), env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest.version.to_string(), "0.3.0");
     assert_eq!(manifest.contributes.len(), 2);
     let middleware = &manifest.contributes[&Capability::Middleware];
     assert_eq!(middleware.version, 7);
-    assert_eq!(middleware.stages, [Stage::Http, Stage::Request]);
+    assert_eq!(
+        middleware.stages,
+        [Stage::Http, Stage::Request, Stage::Outbound]
+    );
     assert!(middleware.http_paths.iter().eq(["/v1/models"]));
     assert!(middleware.omit_body_at.iter().copied().eq([Stage::Request]));
     let observer = &manifest.contributes[&Capability::Observer];
@@ -40,6 +44,12 @@ fn schema_defaults_match_the_runtime_defaults() {
     let config = Config::from_value(&defaults).unwrap();
     assert_eq!(config, Config::from_value(&json!({})).unwrap());
     assert!(!config.active());
+    assert!(!config.sticky_cache_enabled);
+    assert!(config.sticky_cache_inject_body_key);
+    assert!(config.sticky_cache_inject_session_header);
+    assert!(config.sticky_cache_mirror_thread_header);
+    assert!(config.sticky_cache_accounts.is_empty());
+    assert!(config.sticky_cache_extra_headers.is_empty());
 }
 
 #[test]
@@ -58,11 +68,28 @@ fn invalid_configuration_is_rejected_without_echoing_values() {
         json!({ "usageRecoveryEnabled": "secret" }),
         json!({ "usageRecoveryPricing": "secret" }),
         json!({ "usageRecoveryAccountIds": ["secret"] }),
+        json!({ "stickyCacheEnabled": "secret" }),
+        json!({ "stickyCacheInjectBodyKey": "secret" }),
+        json!({ "stickyCacheInjectSessionHeader": "secret" }),
+        json!({ "stickyCacheMirrorThreadHeader": "secret" }),
+        json!({ "stickyCacheAccountIds": ["secret"] }),
+        json!({ "stickyCacheExtraHeaders": ["secret"] }),
+        json!({ "stickyCacheExtraHeaders": "authorization" }),
+        json!({ "stickyCacheExtraHeaders": "cookie" }),
+        json!({ "stickyCacheExtraHeaders": "content-length" }),
+        json!({ "stickyCacheExtraHeaders": "X-Secret-Header" }),
+        json!({ "stickyCacheExtraHeaders": "x-secret:bad" }),
+        json!({ "stickyCacheExtraHeaders": "x-secret bad" }),
+        json!({ "stickyCacheExtraHeaders": "h1,h2,h3,h4,h5,h6,h7,h8,secret" }),
         json!({ "refreshIntervalSeconds": 59 }),
         json!({ "evidenceTtlSeconds": 600 }),
         json!({ "syncTimeoutMilliseconds": 0 }),
     ] {
         let error = Config::from_value(&config).unwrap_err().to_string();
         assert!(!error.contains("secret"), "{error}");
+        assert!(!error.contains("authorization"), "{error}");
+        assert!(!error.contains("cookie"), "{error}");
+        assert!(!error.contains("content-length"), "{error}");
+        assert!(!error.contains("X-Secret-Header"), "{error}");
     }
 }

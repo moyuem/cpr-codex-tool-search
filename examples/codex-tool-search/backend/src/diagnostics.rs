@@ -55,6 +55,18 @@ impl Event {
     }
 
     #[must_use]
+    pub fn flag(mut self, name: &str, value: bool) -> Self {
+        self.fields.insert(name.to_owned(), json!(value));
+        self
+    }
+
+    #[must_use]
+    pub fn tag(mut self, name: &str, value: &'static str) -> Self {
+        self.fields.insert(name.to_owned(), json!(value));
+        self
+    }
+
+    #[must_use]
     pub fn elapsed(mut self, elapsed: Duration) -> Self {
         let milliseconds = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         self.fields

@@ -13,7 +13,8 @@ use gateway_plugin_sdk::{
     call::{host::LogLevel, middleware::MiddlewareBodyFraming, observation},
     client::{
         CallReply, ComposedPlugin, Empty, HostClient, MiddlewareInput, MiddlewareOutput,
-        MiddlewareResponse, PluginBuilder, PluginCall, RequestCall, TypedCall, TypedReply, methods,
+        MiddlewareResponse, OutboundCall, OutboundRequest, PluginBuilder, PluginCall, RequestCall,
+        TypedCall, TypedReply, methods,
     },
 };
 use time::OffsetDateTime;
@@ -64,24 +65,27 @@ pub fn plugin_with_clock(
 enum DispatchCall {
     Http(Box<CatalogCall>),
     Request(Box<RequestCall>),
+    Outbound(Box<OutboundCall>),
 }
 
 enum DispatchReply {
     Http(Box<CatalogReply>),
     Request(Box<MiddlewareResponse>),
+    Outbound(Box<OutboundRequest>),
 }
 
 impl MiddlewareInput for DispatchCall {
     type Output = DispatchReply;
 
     fn accepts(stage: Stage) -> bool {
-        matches!(stage, Stage::Http | Stage::Request)
+        matches!(stage, Stage::Http | Stage::Request | Stage::Outbound)
     }
 
     fn decode(call: PluginCall) -> Result<Self, PluginFault> {
         match call.context.stage {
             Stage::Http => CatalogCall::decode(call).map(Box::new).map(Self::Http),
             Stage::Request => RequestCall::decode(call).map(Box::new).map(Self::Request),
+            Stage::Outbound => OutboundCall::decode(call).map(Box::new).map(Self::Outbound),
             _ => Err(invalid_contract()),
         }
     }
@@ -92,6 +96,7 @@ impl MiddlewareOutput for DispatchReply {
         match self {
             Self::Http(reply) => reply.encode(),
             Self::Request(reply) => reply.encode(),
+            Self::Outbound(reply) => reply.encode(),
         }
     }
 }
@@ -126,6 +131,10 @@ impl Service {
                 .await
                 .map(Box::new)
                 .map(DispatchReply::Request),
+            DispatchCall::Outbound(call) => crate::sticky_cache::handle(&self.config, *call)
+                .await
+                .map(Box::new)
+                .map(DispatchReply::Outbound),
         }
     }
 

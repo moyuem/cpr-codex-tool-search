@@ -7,6 +7,27 @@ use serde::Deserialize;
 use crate::capability::{FallbackMode, ModelPattern};
 
 const MAXIMUM_SOURCES: usize = 8;
+const MAXIMUM_EXTRA_HEADERS: usize = 8;
+const MAXIMUM_HEADER_NAME_BYTES: usize = 64;
+const MAXIMUM_ACCOUNT_IDS_BYTES: usize = 2048;
+const MAXIMUM_EXTRA_HEADERS_BYTES: usize = 512;
+
+const FORBIDDEN_EXTRA_HEADERS: [&str; 14] = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "host",
+    "content-length",
+    "content-type",
+    "content-encoding",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+    "origin",
+    "referer",
+    "user-agent",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -22,6 +43,12 @@ pub struct Config {
     pub usage_recovery_enabled: bool,
     pub usage_recovery_pricing: bool,
     pub usage_recovery_accounts: BTreeSet<String>,
+    pub sticky_cache_enabled: bool,
+    pub sticky_cache_accounts: BTreeSet<String>,
+    pub sticky_cache_inject_body_key: bool,
+    pub sticky_cache_inject_session_header: bool,
+    pub sticky_cache_mirror_thread_header: bool,
+    pub sticky_cache_extra_headers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +95,12 @@ struct Raw {
     usage_recovery_enabled: bool,
     usage_recovery_pricing: bool,
     usage_recovery_account_ids: String,
+    sticky_cache_enabled: bool,
+    sticky_cache_account_ids: String,
+    sticky_cache_inject_body_key: bool,
+    sticky_cache_inject_session_header: bool,
+    sticky_cache_mirror_thread_header: bool,
+    sticky_cache_extra_headers: String,
 }
 
 // 依据：每次同步都会让可信账号向上游读取一次目录，宿主自身每小时刷新一次；
@@ -88,6 +121,12 @@ impl Default for Raw {
             usage_recovery_enabled: true,
             usage_recovery_pricing: true,
             usage_recovery_account_ids: String::new(),
+            sticky_cache_enabled: false,
+            sticky_cache_account_ids: String::new(),
+            sticky_cache_inject_body_key: true,
+            sticky_cache_inject_session_header: true,
+            sticky_cache_mirror_thread_header: true,
+            sticky_cache_extra_headers: String::new(),
         }
     }
 }
@@ -119,6 +158,13 @@ impl Config {
         if !(200..=20_000).contains(&raw.sync_timeout_milliseconds) {
             return Err(InvalidConfig("同步超时超出范围"));
         }
+        if raw.sticky_cache_account_ids.len() > MAXIMUM_ACCOUNT_IDS_BYTES {
+            return Err(InvalidConfig("粘性缓存账号列表超出长度上限"));
+        }
+        if raw.sticky_cache_extra_headers.len() > MAXIMUM_EXTRA_HEADERS_BYTES {
+            return Err(InvalidConfig("额外粘性请求头配置超出长度上限"));
+        }
+        let sticky_cache_extra_headers = extra_headers(&raw.sticky_cache_extra_headers)?;
         Ok(Self {
             provider: provider.to_owned(),
             sources: sources.into_iter().collect(),
@@ -132,6 +178,12 @@ impl Config {
             usage_recovery_enabled: raw.usage_recovery_enabled,
             usage_recovery_pricing: raw.usage_recovery_pricing,
             usage_recovery_accounts: items(&raw.usage_recovery_account_ids).collect(),
+            sticky_cache_enabled: raw.sticky_cache_enabled,
+            sticky_cache_accounts: items(&raw.sticky_cache_account_ids).collect(),
+            sticky_cache_inject_body_key: raw.sticky_cache_inject_body_key,
+            sticky_cache_inject_session_header: raw.sticky_cache_inject_session_header,
+            sticky_cache_mirror_thread_header: raw.sticky_cache_mirror_thread_header,
+            sticky_cache_extra_headers,
         })
     }
 
@@ -150,6 +202,13 @@ impl Config {
         self.usage_recovery_accounts.is_empty()
             || account_id.is_some_and(|id| self.usage_recovery_accounts.contains(id))
     }
+
+    /// 粘性缓存补齐账号范围：留空时对全部 HTTP 上游账号生效，否则仅匹配白名单账号
+    #[must_use]
+    pub fn sticky_cache_allows_account(&self, account_id: Option<&str>) -> bool {
+        self.sticky_cache_accounts.is_empty()
+            || account_id.is_some_and(|id| self.sticky_cache_accounts.contains(id))
+    }
 }
 
 fn items(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -167,4 +226,30 @@ fn patterns(text: &str) -> Result<Vec<ModelPattern>, InvalidConfig> {
         rules.insert(rule);
     }
     Ok(rules.into_iter().collect())
+}
+
+fn extra_headers(text: &str) -> Result<Vec<String>, InvalidConfig> {
+    let mut seen = BTreeSet::new();
+    let mut headers = Vec::new();
+    for item in items(text) {
+        if item.len() > MAXIMUM_HEADER_NAME_BYTES
+            || !item.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
+        {
+            return Err(InvalidConfig(
+                "额外粘性请求头名称仅支持小写字母、数字、连字符和下划线且不超过 64 字节",
+            ));
+        }
+        if FORBIDDEN_EXTRA_HEADERS.contains(&item.as_str()) {
+            return Err(InvalidConfig("额外粘性请求头包含禁止修改的受保护请求头"));
+        }
+        if seen.insert(item.clone()) {
+            if headers.len() >= MAXIMUM_EXTRA_HEADERS {
+                return Err(InvalidConfig("额外粘性请求头数量超过上限"));
+            }
+            headers.push(item);
+        }
+    }
+    Ok(headers)
 }
