@@ -179,6 +179,10 @@ impl UsageAccumulator {
     }
 
     fn observe_anthropic(&mut self, kind: Option<&str>, value: &Value) {
+        let terminal = matches!(kind, Some("message_delta" | "message"));
+        if self.has_terminal_usage() && !terminal {
+            return;
+        }
         let usage = match kind {
             Some("message_start") => value.pointer("/message/usage"),
             _ => value
@@ -214,6 +218,14 @@ impl UsageAccumulator {
             (Some(input), Some(output)) => Some(input.saturating_add(output)),
             _ => number_field(usage, "total_tokens"),
         };
+        let service_tier = extract_service_tier(usage)
+            .or_else(|| value.get("message").and_then(extract_service_tier))
+            .or_else(|| extract_service_tier(value))
+            .or_else(|| {
+                self.captured
+                    .as_ref()
+                    .and_then(|previous| previous.service_tier.clone())
+            });
         self.captured = Some(CapturedUsage {
             input_tokens,
             output_tokens,
@@ -223,8 +235,8 @@ impl UsageAccumulator {
             image_input_tokens: Some(0),
             image_output_tokens: Some(0),
             total_tokens,
-            service_tier: extract_service_tier(value),
-            terminal: matches!(kind, Some("message_delta" | "message")),
+            service_tier,
+            terminal,
         });
     }
 }
@@ -277,68 +289,53 @@ fn is_anthropic_usage_object(usage: &Value) -> bool {
 /// 与宿主 `gateway_protocol::openai::events::extract_usage` 保持一致的提取口径
 fn extract_openai_usage(body: &Value) -> Option<CapturedUsage> {
     let usage = body.get("usage").filter(|value| value.is_object())?;
-    let input_tokens = number_field(usage, "input_tokens")
-        .or_else(|| number_field(usage, "prompt_tokens"))
-        .unwrap_or_default();
-    let output_tokens = number_field(usage, "output_tokens")
-        .or_else(|| number_field(usage, "completion_tokens"))
-        .unwrap_or_default();
-    let cached_input_tokens =
-        nested_number_field(usage, &["input_tokens_details", "cached_tokens"])
-            .or_else(|| nested_number_field(usage, &["prompt_tokens_details", "cached_tokens"]))
-            .or_else(|| number_field(usage, "cached_tokens"))
-            .unwrap_or_default();
-    let cache_write_input_tokens =
+    let input_opt =
+        number_field(usage, "input_tokens").or_else(|| number_field(usage, "prompt_tokens"));
+    let output_opt =
+        number_field(usage, "output_tokens").or_else(|| number_field(usage, "completion_tokens"));
+    let cached_opt = nested_number_field(usage, &["input_tokens_details", "cached_tokens"])
+        .or_else(|| nested_number_field(usage, &["prompt_tokens_details", "cached_tokens"]))
+        .or_else(|| number_field(usage, "cached_tokens"));
+    let cache_write_opt =
         nested_number_field(usage, &["input_tokens_details", "cache_write_tokens"])
             .or_else(|| {
                 nested_number_field(usage, &["prompt_tokens_details", "cache_write_tokens"])
             })
-            .or_else(|| number_field(usage, "cache_write_tokens"))
-            .unwrap_or_default();
-    let reasoning_output_tokens =
-        nested_number_field(usage, &["output_tokens_details", "reasoning_tokens"])
-            .or_else(|| {
-                nested_number_field(usage, &["completion_tokens_details", "reasoning_tokens"])
-            })
-            .or_else(|| number_field(usage, "reasoning_tokens"))
-            .unwrap_or_default();
-    let image_input_tokens = nested_number_field(usage, &["input_tokens_details", "image_tokens"])
-        .or_else(|| nested_number_field(body, &["tool_usage", "image_gen", "input_tokens"]))
-        .unwrap_or_default();
-    let image_output_tokens =
-        nested_number_field(usage, &["output_tokens_details", "image_tokens"])
-            .or_else(|| nested_number_field(body, &["tool_usage", "image_gen", "output_tokens"]))
-            .unwrap_or_default();
-    let total_tokens = number_field(usage, "total_tokens")
-        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+            .or_else(|| number_field(usage, "cache_write_tokens"));
+    let reasoning_opt = nested_number_field(usage, &["output_tokens_details", "reasoning_tokens"])
+        .or_else(|| nested_number_field(usage, &["completion_tokens_details", "reasoning_tokens"]))
+        .or_else(|| number_field(usage, "reasoning_tokens"));
+    let image_input_opt = nested_number_field(usage, &["input_tokens_details", "image_tokens"])
+        .or_else(|| nested_number_field(body, &["tool_usage", "image_gen", "input_tokens"]));
+    let image_output_opt = nested_number_field(usage, &["output_tokens_details", "image_tokens"])
+        .or_else(|| nested_number_field(body, &["tool_usage", "image_gen", "output_tokens"]));
+    let total_opt = number_field(usage, "total_tokens");
 
-    let has_usage = [
-        "input_tokens",
-        "output_tokens",
-        "prompt_tokens",
-        "completion_tokens",
-        "cached_tokens",
-        "cache_write_tokens",
-        "reasoning_tokens",
-        "total_tokens",
-    ]
-    .iter()
-    .any(|field| usage.get(*field).is_some())
-        || usage.get("input_tokens_details").is_some()
-        || usage.get("prompt_tokens_details").is_some()
-        || usage.get("output_tokens_details").is_some()
-        || usage.get("completion_tokens_details").is_some()
-        || image_input_tokens > 0
-        || image_output_tokens > 0;
+    let has_usage = input_opt.is_some()
+        || output_opt.is_some()
+        || cached_opt.is_some()
+        || cache_write_opt.is_some()
+        || reasoning_opt.is_some()
+        || image_input_opt.is_some()
+        || image_output_opt.is_some()
+        || total_opt.is_some();
 
-    has_usage.then_some(CapturedUsage {
+    if !has_usage {
+        return None;
+    }
+
+    let input_tokens = input_opt.unwrap_or_default();
+    let output_tokens = output_opt.unwrap_or_default();
+    let total_tokens = total_opt.unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+
+    Some(CapturedUsage {
         input_tokens: Some(input_tokens),
         output_tokens: Some(output_tokens),
-        cached_input_tokens: Some(cached_input_tokens),
-        cache_write_input_tokens: Some(cache_write_input_tokens),
-        reasoning_output_tokens: Some(reasoning_output_tokens),
-        image_input_tokens: Some(image_input_tokens),
-        image_output_tokens: Some(image_output_tokens),
+        cached_input_tokens: Some(cached_opt.unwrap_or_default()),
+        cache_write_input_tokens: Some(cache_write_opt.unwrap_or_default()),
+        reasoning_output_tokens: Some(reasoning_opt.unwrap_or_default()),
+        image_input_tokens: Some(image_input_opt.unwrap_or_default()),
+        image_output_tokens: Some(image_output_opt.unwrap_or_default()),
         total_tokens: Some(total_tokens),
         service_tier: None,
         terminal: false,

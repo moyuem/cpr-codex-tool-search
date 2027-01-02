@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Deserialize;
+
 /// 可信来源对单个模型的声明
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Support {
@@ -42,7 +44,8 @@ pub enum Visibility {
 }
 
 /// 无可信原生目录证据时的兜底策略
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FallbackMode {
     /// 仅依赖可信来源或显式允许列表
     #[default]
@@ -90,7 +93,7 @@ impl ModelPattern {
 }
 
 #[must_use]
-pub fn matches_any(patterns: &[ModelPattern], model: &str) -> bool {
+fn matches_any(patterns: &[ModelPattern], model: &str) -> bool {
     patterns.iter().any(|pattern| pattern.matches(model))
 }
 
@@ -100,7 +103,7 @@ const MAXIMUM_ALIAS_HOPS: usize = 20;
 ///
 /// 宿主遇到循环或超长链会退回原名，此时无法确认身份，返回 None
 #[must_use]
-pub fn resolve<'a>(mappings: &'a Mappings, slug: &'a str) -> Option<&'a str> {
+fn resolve<'a>(mappings: &'a Mappings, slug: &'a str) -> Option<&'a str> {
     let mut current = slug;
     let mut seen = BTreeSet::new();
     for _ in 0..MAXIMUM_ALIAS_HOPS {
@@ -116,7 +119,7 @@ pub fn resolve<'a>(mappings: &'a Mappings, slug: &'a str) -> Option<&'a str> {
 }
 
 /// 合并同级可信来源：任一明确否定即否决，至少一个明确肯定才支持
-pub fn merge<'a>(evidence: impl IntoIterator<Item = &'a Evidence>, model: &str) -> Support {
+fn merge<'a>(evidence: impl IntoIterator<Item = &'a Evidence>, model: &str) -> Support {
     let mut merged = Support::Unknown;
     for source in evidence {
         match source.get(model) {

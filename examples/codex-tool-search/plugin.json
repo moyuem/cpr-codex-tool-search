@@ -3,12 +3,12 @@
   "publisher": "local",
   "name": "codex-tool-search",
   "displayName": "Codex 工具搜索修正与用量补写",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "修正 /v1/models 返回中错误的 supports_search_tool 声明，自动补写流式响应缺失的 Token 用量与计价，并按需为出站 Responses 请求补齐粘性缓存键与会话头",
   "license": "Apache-2.0",
   "author": "moyue",
   "engines": {
-    "codex-proxy-rs": ">=3.70.0, <4.0.0"
+    "codex-proxy-rs": ">=3.72.0-rc.2, <4.0.0"
   },
   "main": "bin/plugin",
   "runtime": "trustedProcess",

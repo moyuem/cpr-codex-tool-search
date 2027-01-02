@@ -18,16 +18,16 @@ CPR 插件 `local.codex-tool-search`，包含三项相互独立的能力：
 
 | 项目 | 值 |
 | --- | --- |
-| 宿主 | `codex-proxy-rs` `>=3.70.0, <4.0.0` |
+| 宿主 | `codex-proxy-rs` `>=3.72.0-rc.2, <4.0.0` |
 | 平台 | Linux x86_64，glibc 2.34 或更高（官方镜像满足） |
 | 协议 | 清单 v2，进程协议 v9，中间件 v7（`http` 仅挂载 `/v1/models`、`request` 启用 `omitBodyAt`、`outbound` 仅在开启粘性缓存补齐时处理），观察器 v2 |
-| SDK 与 CLI | 均固定到 `e110812fe1b6726459ce709ec11e7cb4f59c9643` |
+| SDK 与 CLI | 均固定到 `3ba32a0be4d941e073207a4a6a8064304f83c9de` |
 
 插件以 `trustedProcess` 运行，与网关同权限，没有沙箱。安装前请核对来源和 SHA-256。
 
 ## 安装与启用
 
-1. 在“插件管理”上传 `local.codex-tool-search-0.3.0-x86_64-unknown-linux-gnu.tar.gz`（或从 GitHub Release 安装），核对摘要后安装。
+1. 在“插件管理”上传 `local.codex-tool-search-0.3.1-x86_64-unknown-linux-gnu.tar.gz`（或从 GitHub Release 安装），核对摘要后安装。
 2. 安装后插件会以默认配置启用：
    - **缺失 Token 用量补写**默认开启（`usageRecoveryEnabled: true`），对宿主已正常记录 Token 的请求不做任何写入；
    - **出站粘性缓存键自动补齐**默认关闭（`stickyCacheEnabled: false`），升级零意外；需开启时建议先在 `stickyCacheAccountIds` 限定单个测试账号验证；
@@ -35,8 +35,8 @@ CPR 插件 `local.codex-tool-search`，包含三项相互独立的能力：
    - **纯 API Key 接入（无 OAuth 账号）**：留空 `trustedAccountIds`，打开 `namespaceConfirmed`，将 `fallbackMode` 设为 `listed_models`（自动为所有常规 `visibility: "list"` 模型开启，并跳过 CPR 标记为 `hide` 的生图/实时语音/TTS 专用模型）；若只想针对部分模型开启，保持 `fallbackMode` 为 `off` 并填写 `includedModels`（支持精确 ID 与末尾 `*` 前缀通配，如 `gpt-5.4*`）。
    - **OAuth + API Key 混合接入**：填写官方 OAuth 账号 ID 到 `trustedAccountIds`，打开 `namespaceConfirmed`，按需将 `fallbackMode` 设为 `listed_models`（OAuth 目录中明确为 `false` 的模型仍会被否决，OAuth 未收录的常规 API 型号自动走兜底开启）。
    - **仅严格依据 OAuth 目录**：填写官方 OAuth 账号 ID 到 `trustedAccountIds`，打开 `namespaceConfirmed`，保持 `fallbackMode` 为 `off`。
-4. 用受影响线路的 Client Key 请求 `/v1/models?client_version=<客户端版本>`，与修改前比较。
-5. Codex 客户端会缓存目录，刷新目录并新建会话后再观察工具加载。
+3. 用受影响线路的 Client Key 请求 `/v1/models?client_version=<客户端版本>`，与修改前比较。
+4. Codex 客户端会缓存目录，刷新目录并新建会话后再观察工具加载。
 
 ### 选择可信来源
 
@@ -168,7 +168,7 @@ cargo clippy --manifest-path "$manifest" --all-targets --all-features --locked -
 cargo test --manifest-path "$manifest" --locked
 bash -n scripts/package-codex-tool-search
 cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git \
-  --rev e110812fe1b6726459ce709ec11e7cb4f59c9643 codex-proxy-plugin-cli --root .tools
+  --rev 3ba32a0be4d941e073207a4a6a8064304f83c9de codex-proxy-plugin-cli --root .tools
 PLUGIN_CLI="$PWD/.tools/bin/cpr-plugin" bash scripts/package-codex-tool-search x86_64-unknown-linux-gnu
 ```
 

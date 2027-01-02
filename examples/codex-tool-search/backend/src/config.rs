@@ -9,7 +9,9 @@ use crate::capability::{FallbackMode, ModelPattern};
 const MAXIMUM_SOURCES: usize = 8;
 const MAXIMUM_EXTRA_HEADERS: usize = 8;
 const MAXIMUM_HEADER_NAME_BYTES: usize = 64;
+const MAXIMUM_PROVIDER_BYTES: usize = 128;
 const MAXIMUM_ACCOUNT_IDS_BYTES: usize = 2048;
+const MAXIMUM_MODELS_BYTES: usize = 8192;
 const MAXIMUM_EXTRA_HEADERS_BYTES: usize = 512;
 
 const FORBIDDEN_EXTRA_HEADERS: [&str; 14] = [
@@ -63,30 +65,12 @@ impl fmt::Display for InvalidConfig {
 impl std::error::Error for InvalidConfig {}
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum RawFallbackMode {
-    Off,
-    ListedModels,
-    AllModels,
-}
-
-impl From<RawFallbackMode> for FallbackMode {
-    fn from(mode: RawFallbackMode) -> Self {
-        match mode {
-            RawFallbackMode::Off => Self::Off,
-            RawFallbackMode::ListedModels => Self::ListedModels,
-            RawFallbackMode::AllModels => Self::AllModels,
-        }
-    }
-}
-
-#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Raw {
     trusted_account_ids: String,
     provider: String,
     namespace_confirmed: bool,
-    fallback_mode: RawFallbackMode,
+    fallback_mode: FallbackMode,
     included_models: String,
     excluded_models: String,
     refresh_interval_seconds: u64,
@@ -112,7 +96,7 @@ impl Default for Raw {
             trusted_account_ids: String::new(),
             provider: "openai".to_owned(),
             namespace_confirmed: false,
-            fallback_mode: RawFallbackMode::Off,
+            fallback_mode: FallbackMode::Off,
             included_models: String::new(),
             excluded_models: String::new(),
             refresh_interval_seconds: 900,
@@ -137,13 +121,24 @@ impl Config {
     /// 字段类型、范围或跨字段约束不满足时返回错误；错误文本不包含配置值
     pub fn from_value(value: &serde_json::Value) -> Result<Self, InvalidConfig> {
         let raw = Raw::deserialize(value).map_err(|_| InvalidConfig("字段或类型不符合清单"))?;
+        if raw.provider.len() > MAXIMUM_PROVIDER_BYTES {
+            return Err(InvalidConfig("provider 超出长度上限"));
+        }
         let provider = raw.provider.trim();
-        if provider.is_empty() || provider.contains([',', ' ']) {
+        if provider.is_empty() || provider.chars().any(|ch| ch.is_whitespace() || ch == ',') {
             return Err(InvalidConfig("provider 必须是单个提供方标识"));
+        }
+        if raw.trusted_account_ids.len() > MAXIMUM_ACCOUNT_IDS_BYTES {
+            return Err(InvalidConfig("可信来源账号列表超出长度上限"));
         }
         let sources: BTreeSet<_> = items(&raw.trusted_account_ids).collect();
         if sources.len() > MAXIMUM_SOURCES {
             return Err(InvalidConfig("可信来源账号超过上限"));
+        }
+        if raw.included_models.len() > MAXIMUM_MODELS_BYTES
+            || raw.excluded_models.len() > MAXIMUM_MODELS_BYTES
+        {
+            return Err(InvalidConfig("模型匹配规则超出长度上限"));
         }
         let included = patterns(&raw.included_models)?;
         let excluded = patterns(&raw.excluded_models)?;
@@ -158,6 +153,9 @@ impl Config {
         if !(200..=20_000).contains(&raw.sync_timeout_milliseconds) {
             return Err(InvalidConfig("同步超时超出范围"));
         }
+        if raw.usage_recovery_account_ids.len() > MAXIMUM_ACCOUNT_IDS_BYTES {
+            return Err(InvalidConfig("用量补写账号列表超出长度上限"));
+        }
         if raw.sticky_cache_account_ids.len() > MAXIMUM_ACCOUNT_IDS_BYTES {
             return Err(InvalidConfig("粘性缓存账号列表超出长度上限"));
         }
@@ -169,7 +167,7 @@ impl Config {
             provider: provider.to_owned(),
             sources: sources.into_iter().collect(),
             namespace_confirmed: raw.namespace_confirmed,
-            fallback_mode: raw.fallback_mode.into(),
+            fallback_mode: raw.fallback_mode,
             included,
             excluded,
             refresh_interval: Duration::from_secs(raw.refresh_interval_seconds),

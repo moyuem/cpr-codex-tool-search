@@ -3,25 +3,22 @@
 use std::sync::{Arc, Mutex};
 
 use codex_proxy_plugin_tool_search::{
-    app::plugin_with_clock,
-    config::Config,
     sticky_cache::is_responses_uri,
     sticky_cache_key::{
         DerivationContext, KeySource, SkipReason, StickyOptions, is_safe_header_value,
-        plan_for_json_body,
+        plan_for_json_body, plan_for_json_bytes,
     },
 };
 use gateway_plugin_sdk::{
-    CallContext, Frame, Message, Stage,
+    Frame, Message, Stage,
     call::middleware::{
         AccountRelation, HANDLE_METHOD, MiddlewareHeader, NEXT_METHOD, outbound as wire,
     },
-    client::{PluginSession, SessionConfig, read_frame, write_frame},
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadHalf, WriteHalf};
 
-use crate::support::{host::hello, virtual_clock};
+use crate::support::rpc::RawSession;
 
 fn header(name: &str, value: &str) -> MiddlewareHeader {
     MiddlewareHeader {
@@ -433,6 +430,140 @@ fn responses_uri_matching_normalizes_host_query_and_trailing_slash() {
     assert!(!is_responses_uri("https://example.test/v1/my_responses"));
 }
 
+#[test]
+fn byte_preserving_injection_keeps_key_order_whitespace_and_handles_null_blank_and_empty_objects() {
+    // 1. 缺失 prompt_cache_key：按字节保留外层与嵌套 tools/input 顺序、空白、数字格式与转义
+    let raw = r#"{ "z_last": 1.500, "model": "gpt-5.4", "instructions": "Sys \u00e9", "tools": [{"name":"b","parameters":{"z":1,"a":2}}], "input": [{"role": "user", "content": "Hello"}] }"#;
+    let plan =
+        plan_for_json_bytes(&[], raw.as_bytes(), default_context(), default_options()).unwrap();
+    assert_eq!(plan.source, KeySource::Derived);
+    let rewritten = String::from_utf8(plan.rewritten_body.unwrap()).unwrap();
+    let expected = raw.replace(
+        r#"{"role": "user", "content": "Hello"}] }"#,
+        &format!(
+            r#"{{"role": "user", "content": "Hello"}}],"prompt_cache_key":"{}" }}"#,
+            plan.key
+        ),
+    );
+    assert_eq!(rewritten, expected);
+
+    // 2. prompt_cache_key 为 null 或空白字符串：仅替换值本身
+    for raw in [
+        r#"{ "z": 1, "prompt_cache_key" :  null , "model": "gpt-5.4", "instructions": "Sys" }"#,
+        r#"{ "z": 1, "prompt_cache_key" :  "   " , "model": "gpt-5.4", "instructions": "Sys" }"#,
+    ] {
+        let plan =
+            plan_for_json_bytes(&[], raw.as_bytes(), default_context(), default_options()).unwrap();
+        let rewritten = String::from_utf8(plan.rewritten_body.unwrap()).unwrap();
+        let parsed: Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(parsed["prompt_cache_key"], plan.key);
+        assert!(rewritten.starts_with(r#"{ "z": 1, "prompt_cache_key" :  ""#));
+        assert!(rewritten.ends_with(r#" , "model": "gpt-5.4", "instructions": "Sys" }"#));
+    }
+
+    // 3. 空对象 {} 配合既有头：无前导逗号插入
+    let empty_plan = plan_for_json_bytes(
+        &[header("session-id", "sess-empty-obj")],
+        b"{  }",
+        default_context(),
+        default_options(),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(empty_plan.rewritten_body.unwrap()).unwrap(),
+        r#"{  "prompt_cache_key":"sess-empty-obj"}"#
+    );
+}
+
+#[test]
+fn oversized_existing_keys_normalize_consistently_and_extra_headers_act_as_source() {
+    // 1. >128B 正文 prompt_cache_key：绝不覆盖正文，且镜像头用其确定性 UUIDv5（而非无关派生键）
+    let long_key = "k".repeat(200);
+    let body = json!({
+        "model": "gpt-5.4",
+        "prompt_cache_key": long_key,
+        "instructions": "sys",
+        "input": "hello"
+    });
+    let plan_a =
+        plan_for_json_body(&[], body.clone(), default_context(), default_options()).unwrap();
+    let plan_b = plan_for_json_body(
+        &[],
+        body,
+        DerivationContext {
+            client_key_id: "other-tenant",
+            account_id: "other-acct",
+            ..default_context()
+        },
+        default_options(),
+    )
+    .unwrap();
+    assert_eq!(plan_a.source, KeySource::Existing);
+    assert!(plan_a.rewritten_body.is_none());
+    assert_uuid_v5(&plan_a.key);
+    // 来自同一既有长键的归一化结果与上下文无关，说明没有退化为无关派生键
+    assert_eq!(plan_a.key, plan_b.key);
+
+    // 2. 配置的 extra_headers（如 prompt-cache-key）作为既有键来源对称识别
+    let extras = vec!["prompt-cache-key".to_owned()];
+    let options = StickyOptions {
+        extra_headers: &extras,
+        ..default_options()
+    };
+    let plan = plan_for_json_body(
+        &[header("prompt-cache-key", "pck-from-extra-hdr")],
+        json!({"model": "gpt-5.4", "instructions": "sys", "input": "hi"}),
+        default_context(),
+        options,
+    )
+    .unwrap();
+    assert_eq!(plan.source, KeySource::Existing);
+    assert_eq!(plan.key, "pck-from-extra-hdr");
+    let rewritten: Value = serde_json::from_slice(plan.rewritten_body.as_ref().unwrap()).unwrap();
+    assert_eq!(rewritten["prompt_cache_key"], "pck-from-extra-hdr");
+    assert_eq!(
+        plan.headers_to_set,
+        vec![
+            ("session-id".to_owned(), b"pck-from-extra-hdr".to_vec()),
+            ("thread-id".to_owned(), b"pck-from-extra-hdr".to_vec()),
+        ]
+    );
+
+    // 3. client_metadata / metadata.session_id 与多段 input_text / UTF-8 截断
+    let meta_plan = plan_for_json_body(
+        &[],
+        json!({
+            "model": "gpt-5.4",
+            "metadata": { "session_id": "meta-sess-42" }
+        }),
+        default_context(),
+        default_options(),
+    )
+    .unwrap();
+    assert_eq!(meta_plan.source, KeySource::Existing);
+    assert_eq!(meta_plan.key, "meta-sess-42");
+
+    let long_utf8 = "中".repeat(4000); // 12000 bytes > 8192B cap
+    let p_long = plan_for_json_body(
+        &[],
+        json!({
+            "model": "gpt-5.4",
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": long_utf8},
+                    {"type": "text", "text": "tail-ignored-past-cap"}
+                ]
+            }]
+        }),
+        default_context(),
+        default_options(),
+    )
+    .unwrap();
+    assert_eq!(p_long.source, KeySource::Derived);
+    assert_uuid_v5(&p_long.key);
+}
+
 #[derive(Default)]
 struct OutboundHostState {
     next_calls: usize,
@@ -440,9 +571,7 @@ struct OutboundHostState {
 }
 
 struct OutboundHarness<R, W> {
-    reader: R,
-    writer: W,
-    next_id: u64,
+    rpc: RawSession<R, W>,
     state: Arc<Mutex<OutboundHostState>>,
 }
 
@@ -451,31 +580,11 @@ type DuplexOutboundHarness = OutboundHarness<ReadHalf<DuplexStream>, WriteHalf<D
 async fn start_outbound_session(
     configuration: Value,
 ) -> (DuplexOutboundHarness, Arc<Mutex<OutboundHostState>>) {
-    let (host, plugin) = tokio::io::duplex(2 * 1024 * 1024);
-    let (p_reader, p_writer) = tokio::io::split(plugin);
-    let clock = virtual_clock();
-    tokio::spawn(async move {
-        let session = PluginSession::accept(p_reader, p_writer, SessionConfig::default())
-            .await
-            .unwrap();
-        let config = Config::from_value(&session.handshake().configuration).unwrap();
-        session
-            .run(plugin_with_clock(config, clock).unwrap())
-            .await
-            .unwrap();
-    });
-    let (mut h_reader, mut h_writer) = tokio::io::split(host);
-    write_frame(&mut h_writer, &hello(configuration))
-        .await
-        .unwrap();
-    let ready = read_frame(&mut h_reader).await.unwrap();
-    assert!(matches!(ready.message, Message::Ready { .. }));
+    let rpc = RawSession::start(configuration).await;
     let state = Arc::new(Mutex::new(OutboundHostState::default()));
     (
         OutboundHarness {
-            reader: h_reader,
-            writer: h_writer,
-            next_id: 1,
+            rpc,
             state: Arc::clone(&state),
         },
         state,
@@ -492,81 +601,48 @@ where
         call_head: wire::CallHead,
         body: Vec<u8>,
     ) -> (wire::RequestHead, Vec<u8>) {
-        let call_id = self.next_id;
-        self.next_id += 2;
-        let request_id = call_head.metadata.request_id.clone();
-        let account_id = call_head.metadata.account_id.clone();
-        write_frame(
-            &mut self.writer,
-            &Frame {
+        let call_id = self.rpc.next_call_id();
+        let mut context = RawSession::<R, W>::call_context(
+            call_id,
+            Stage::Outbound,
+            30_000,
+            false,
+            call_head.metadata.request_id.clone(),
+        );
+        context.attempt_id = Some(format!("attempt-{call_id}"));
+        context.account_id = Some(call_head.metadata.account_id.clone());
+        context.credential_revision = Some(1);
+        self.rpc
+            .send(&Frame {
                 message: Message::Call {
                     id: call_id,
                     method: HANDLE_METHOD.to_owned(),
-                    context: CallContext {
-                        request: None,
-                        call_id,
-                        instance_id: "test-instance".to_owned(),
-                        generation: 1,
-                        incarnation: "test-session".to_owned(),
-                        stage: Stage::Outbound,
-                        timeout_ms: 30_000,
-                        resource_stream: false,
-                        resource_scope_id: format!("scope-{call_id}"),
-                        request_id: Some(request_id),
-                        attempt_id: Some(format!("attempt-{call_id}")),
-                        account_id: Some(account_id),
-                        credential_revision: Some(1),
-                    },
+                    context,
                     params: serde_json::to_value(call_head).unwrap(),
                 },
                 payload: body,
-            },
-        )
-        .await
-        .unwrap();
+            })
+            .await;
 
         loop {
-            let frame = read_frame(&mut self.reader).await.unwrap();
+            let frame = self.rpc.recv().await;
             match frame.message {
                 Message::Callback {
                     id, method, params, ..
                 } => match method.as_str() {
                     NEXT_METHOD => {
                         self.state.lock().unwrap().next_calls += 1;
-                        write_frame(
-                            &mut self.writer,
-                            &Frame {
-                                message: Message::Result { id, result: params },
-                                payload: frame.payload,
-                            },
-                        )
-                        .await
-                        .unwrap();
+                        self.rpc.reply_ok(id, params, frame.payload).await;
                     }
                     "host.log" => {
                         let event = params["event"].as_str().unwrap_or_default().to_owned();
                         self.state.lock().unwrap().logs.push((event, params));
-                        write_frame(
-                            &mut self.writer,
-                            &Frame::control(Message::Result {
-                                id,
-                                result: json!({}),
-                            }),
-                        )
-                        .await
-                        .unwrap();
+                        self.rpc.reply_log_recorded(id).await;
                     }
                     other => panic!("unexpected outbound callback: {other}"),
                 },
                 Message::Suspend { .. } | Message::CallbackConsumed { .. } => {}
-                Message::Resume { id, epoch } => {
-                    write_frame(
-                        &mut self.writer,
-                        &Frame::control(Message::Resumed { id, epoch }),
-                    )
-                    .await
-                    .unwrap();
-                }
+                Message::Resume { id, epoch } => self.rpc.reply_resumed(id, epoch).await,
                 Message::Result { id, result } if id == call_id => {
                     let head: wire::RequestHead = serde_json::from_value(result).unwrap();
                     return (head, frame.payload);
@@ -579,8 +655,8 @@ where
         }
     }
 
-    async fn shutdown(mut self) {
-        let _ = write_frame(&mut self.writer, &Frame::control(Message::Shutdown)).await;
+    async fn shutdown(self) {
+        self.rpc.shutdown().await;
     }
 }
 
@@ -933,4 +1009,60 @@ async fn outbound_preserves_compressed_non_json_invalid_json_and_oversized_bodie
             .iter()
             .any(|(event, _)| event == "sticky_cache.passthrough")
     );
+}
+
+#[tokio::test]
+async fn outbound_collapses_duplicate_blank_headers_and_respects_injection_toggles() {
+    // 1. 两个空白 session-id 头在补齐时合并为单个非空头，不残留空白重复头
+    let (mut harness, _state) = start_outbound_session(json!({
+        "stickyCacheEnabled": true
+    }))
+    .await;
+    let body = br#"{"model":"gpt-5.4","instructions":"sys","input":"hi"}"#.to_vec();
+    let head = sample_call(
+        wire::Target::Http {
+            method: "POST".into(),
+            uri: "https://upstream.test/v1/responses".into(),
+        },
+        vec![
+            header("content-type", "application/json"),
+            header("session-id", ""),
+            header("Session-Id", "   "),
+        ],
+        "acct-any",
+    );
+    let (out_head, out_body) = harness.run_outbound(head, body).await;
+    harness.shutdown().await;
+    let parsed: Value = serde_json::from_slice(&out_body).unwrap();
+    let key = parsed["prompt_cache_key"].as_str().unwrap();
+    let session_headers: Vec<&[u8]> = out_head
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("session-id"))
+        .map(|h| h.value.as_slice())
+        .collect();
+    assert_eq!(session_headers, vec![key.as_bytes()]);
+
+    // 2. 关闭 body / thread 补写，仅补齐 session-id 头时原样保留正文
+    let (mut harness, _state) = start_outbound_session(json!({
+        "stickyCacheEnabled": true,
+        "stickyCacheInjectBodyKey": false,
+        "stickyCacheInjectSessionHeader": true,
+        "stickyCacheMirrorThreadHeader": false
+    }))
+    .await;
+    let body = br#"{"z":1,"model":"gpt-5.4","instructions":"sys","input":"hi"}"#.to_vec();
+    let head = sample_call(
+        wire::Target::Http {
+            method: "POST".into(),
+            uri: "https://upstream.test/v1/responses".into(),
+        },
+        vec![header("content-type", "application/json")],
+        "acct-any",
+    );
+    let (out_head, out_body) = harness.run_outbound(head, body.clone()).await;
+    harness.shutdown().await;
+    assert_eq!(out_body, body);
+    assert!(header_value(&out_head.headers, "session-id").is_some());
+    assert!(header_value(&out_head.headers, "thread-id").is_none());
 }

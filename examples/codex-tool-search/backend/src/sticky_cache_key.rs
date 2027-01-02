@@ -1,12 +1,17 @@
-//! 粘性缓存键的纯函数实现：既有标识提取、确定性 UUIDv5 派生与 JSON 正文最小化注入
+//! 粘性缓存键的纯函数实现：既有标识提取、确定性 UUIDv5 派生与 JSON 正文按字节最小化注入
 //!
 //! 本模块不依赖网络、异步运行时或宿主客户端，确保在单元测试中可完整验证稳定性、隔离性与幂等性。
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
 use gateway_plugin_sdk::call::middleware::MiddlewareHeader;
-use serde_json::{Map, Value};
+use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
+
+use crate::{
+    document::{Fields, offset},
+    http::{has_non_empty_header, headers as header_values},
+};
 
 const DOMAIN_DERIVED: &[u8] = b"cpr-sticky-cache-v1";
 const DOMAIN_EXISTING_NORMALIZE: &[u8] = b"cpr-sticky-cache-existing-v1";
@@ -47,7 +52,6 @@ pub enum SkipReason {
     NoCallerIdentity,
     NoAnchor,
     NotJsonObject,
-    AlreadyPresent,
 }
 
 impl SkipReason {
@@ -58,9 +62,15 @@ impl SkipReason {
             Self::NoCallerIdentity => "no_caller_identity",
             Self::NoAnchor => "no_anchor",
             Self::NotJsonObject => "not_json_object",
-            Self::AlreadyPresent => "already_present",
         }
     }
+}
+
+/// 针对原始 JSON 字节计算补齐计划时的失败分类
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonPlanError {
+    InvalidJson,
+    Skipped(SkipReason),
 }
 
 /// 针对单次出站请求计算出的改写计划
@@ -81,13 +91,20 @@ impl StickyPlan {
     }
 }
 
+enum PromptCacheKeyField {
+    Missing,
+    Replaceable(Range<usize>),
+    Present(String),
+    NonReplaceable(Option<String>),
+}
+
 /// 仅基于请求头提取既有粘性标识并计算需要镜像的缺失头（用于压缩正文等跳过正文改写的场景）
 #[must_use]
-pub fn plan_headers_only(
+pub(crate) fn plan_headers_only(
     headers: &[MiddlewareHeader],
     options: StickyOptions<'_>,
 ) -> Option<StickyPlan> {
-    let existing = extract_existing_from_headers(headers)?;
+    let existing = extract_existing_from_headers(headers, options.extra_headers)?;
     let key = normalize_for_header(&existing);
     let headers_to_set = collect_missing_headers(headers, &key, options);
     Some(StickyPlan {
@@ -98,32 +115,40 @@ pub fn plan_headers_only(
     })
 }
 
-/// 针对已解析的 JSON 正文与请求头，计算完整的粘性缓存补齐计划
+/// 针对原始 JSON 字节与请求头，计算完整的粘性缓存补齐计划。
+///
+/// 仅解析需要检查的顶层字段，并在注入 `prompt_cache_key` 时按字节原样保留其余所有字段、
+/// 键顺序、空白与数字格式，避免 `BTreeMap` 重排破坏上游提示词缓存前缀。
 ///
 /// # Errors
 ///
-/// 满足保守透传条件（非 JSON 对象、含 `previous_response_id`、无调用方隔离标识或无稳定文本锚点）时返回 [`SkipReason`]
-pub fn plan_for_json_body(
+/// 非法 UTF-8 / JSON 返回 [`JsonPlanError::InvalidJson`]；满足保守透传条件返回 [`JsonPlanError::Skipped`]
+pub fn plan_for_json_bytes(
     headers: &[MiddlewareHeader],
-    body: Value,
+    body: &[u8],
     context: DerivationContext<'_>,
     options: StickyOptions<'_>,
-) -> Result<StickyPlan, SkipReason> {
-    let Value::Object(mut object) = body else {
-        return Err(SkipReason::NotJsonObject);
-    };
+) -> Result<StickyPlan, JsonPlanError> {
+    let text = std::str::from_utf8(body).map_err(|_| JsonPlanError::InvalidJson)?;
+    let raw: &RawValue = serde_json::from_str(text).map_err(|_| JsonPlanError::InvalidJson)?;
+    if !raw.get().starts_with('{') {
+        return Err(JsonPlanError::Skipped(SkipReason::NotJsonObject));
+    }
+    let fields = Fields::parse(text).map_err(|_| JsonPlanError::InvalidJson)?;
+    let pck_field = inspect_prompt_cache_key(text, &fields);
 
-    let (key, source) = if let Some(existing) = extract_existing(headers, &object) {
-        (normalize_for_header(&existing), KeySource::Existing)
-    } else {
-        let derived = derive_deterministic_key(headers, &object, context)?;
-        (derived, KeySource::Derived)
-    };
+    let (key, source) =
+        if let Some(existing) = extract_existing(headers, &fields, &pck_field, options) {
+            (normalize_for_header(&existing), KeySource::Existing)
+        } else {
+            let derived = derive_deterministic_key(headers, &fields, context)
+                .map_err(JsonPlanError::Skipped)?;
+            (derived, KeySource::Derived)
+        };
 
     let headers_to_set = collect_missing_headers(headers, &key, options);
-    let rewritten_body = if options.inject_body_key && should_inject_body_key(&object) {
-        object.insert("prompt_cache_key".to_owned(), Value::String(key.clone()));
-        serde_json::to_vec(&Value::Object(object)).ok()
+    let rewritten_body = if options.inject_body_key {
+        inject_prompt_cache_key(text, &fields, &pck_field, &key)
     } else {
         None
     };
@@ -136,45 +161,26 @@ pub fn plan_for_json_body(
     })
 }
 
-/// 按既定优先级提取第一个去空白后非空的既有粘性标识（长度 <= 128 字节）
-#[must_use]
-pub fn extract_existing(headers: &[MiddlewareHeader], body: &Map<String, Value>) -> Option<String> {
-    if let Some(value) = non_empty_body_string(body.get("prompt_cache_key")) {
-        return Some(value);
+/// 针对已解析的 JSON `Value` 与请求头，计算完整的粘性缓存补齐计划
+///
+/// # Errors
+///
+/// 满足保守透传条件（非 JSON 对象、含 `previous_response_id`、无调用方隔离标识或无稳定文本锚点）时返回 [`SkipReason`]
+pub fn plan_for_json_body(
+    headers: &[MiddlewareHeader],
+    body: Value,
+    context: DerivationContext<'_>,
+    options: StickyOptions<'_>,
+) -> Result<StickyPlan, SkipReason> {
+    if !body.is_object() {
+        return Err(SkipReason::NotJsonObject);
     }
-    if let Some(value) = extract_existing_from_headers(headers) {
-        return Some(value);
+    let bytes = serde_json::to_vec(&body).map_err(|_| SkipReason::NotJsonObject)?;
+    match plan_for_json_bytes(headers, &bytes, context, options) {
+        Ok(plan) => Ok(plan),
+        Err(JsonPlanError::Skipped(reason)) => Err(reason),
+        Err(JsonPlanError::InvalidJson) => Err(SkipReason::NotJsonObject),
     }
-    if let Some(value) = nested_session_id(body, "client_metadata") {
-        return Some(value);
-    }
-    nested_session_id(body, "metadata")
-}
-
-/// 仅从请求头按优先级提取既有标识：`session-id` → 别名头
-#[must_use]
-pub fn extract_existing_from_headers(headers: &[MiddlewareHeader]) -> Option<String> {
-    if let Some(value) = first_non_empty_header(headers, "session-id") {
-        return Some(value);
-    }
-    for alias in HEADER_ALIASES {
-        if let Some(value) = first_non_empty_header(headers, alias) {
-            return Some(value);
-        }
-    }
-    None
-}
-
-/// 若既有标识符合安全 HTTP 头值要求则保留原值，否则改为其 SHA-256 派生的 RFC 4122 v5 UUID
-#[must_use]
-pub fn normalize_for_header(value: &str) -> String {
-    if is_safe_header_value(value) {
-        return value.to_owned();
-    }
-    let mut hasher = Sha256::new();
-    feed_field(&mut hasher, b"domain", DOMAIN_EXISTING_NORMALIZE);
-    feed_field(&mut hasher, b"existing", value.as_bytes());
-    format_uuid_v5(hasher.finalize().into())
 }
 
 /// 判断字符串是否适合作为安全 HTTP 头值（无控制字符/换行，可打印 ASCII 且长度 <= 128）
@@ -185,14 +191,137 @@ pub fn is_safe_header_value(value: &str) -> bool {
         && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
 }
 
+fn inspect_prompt_cache_key(text: &str, fields: &Fields<'_>) -> PromptCacheKeyField {
+    match fields.unique("prompt_cache_key") {
+        Ok(None) => PromptCacheKeyField::Missing,
+        Ok(Some(raw)) => {
+            if raw.get() == "null" {
+                return offset(text, raw.get()).map_or(
+                    PromptCacheKeyField::NonReplaceable(None),
+                    PromptCacheKeyField::Replaceable,
+                );
+            }
+            if let Ok(value) = serde_json::from_str::<String>(raw.get()) {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return offset(text, raw.get()).map_or(
+                        PromptCacheKeyField::NonReplaceable(None),
+                        PromptCacheKeyField::Replaceable,
+                    );
+                }
+                return PromptCacheKeyField::Present(trimmed.to_owned());
+            }
+            PromptCacheKeyField::NonReplaceable(None)
+        }
+        Err(_) => {
+            // 存在重复键时保守不改写正文，按 JSON 末键优先语义提取既有非空标识
+            let existing = fields
+                .last("prompt_cache_key")
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            PromptCacheKeyField::NonReplaceable(existing)
+        }
+    }
+}
+
+fn inject_prompt_cache_key(
+    text: &str,
+    fields: &Fields<'_>,
+    pck_field: &PromptCacheKeyField,
+    key: &str,
+) -> Option<Vec<u8>> {
+    let encoded_key = serde_json::to_string(key).ok()?;
+    match pck_field {
+        PromptCacheKeyField::Replaceable(span) => {
+            let mut output = String::with_capacity(text.len() + encoded_key.len());
+            output.push_str(&text[..span.start]);
+            output.push_str(&encoded_key);
+            output.push_str(&text[span.end..]);
+            Some(output.into_bytes())
+        }
+        PromptCacheKeyField::Missing => {
+            let (insert_at, needs_comma) = if let Some((_, last_value)) = fields.0.last() {
+                (offset(text, last_value.get())?.end, true)
+            } else {
+                (text.rfind('}')?, false)
+            };
+            let mut output = String::with_capacity(text.len() + encoded_key.len() + 24);
+            output.push_str(&text[..insert_at]);
+            if needs_comma {
+                output.push(',');
+            }
+            output.push_str("\"prompt_cache_key\":");
+            output.push_str(&encoded_key);
+            output.push_str(&text[insert_at..]);
+            Some(output.into_bytes())
+        }
+        PromptCacheKeyField::Present(_) | PromptCacheKeyField::NonReplaceable(_) => None,
+    }
+}
+
+/// 按既定优先级提取第一个去空白后非空的既有粘性标识
+fn extract_existing(
+    headers: &[MiddlewareHeader],
+    fields: &Fields<'_>,
+    pck_field: &PromptCacheKeyField,
+    options: StickyOptions<'_>,
+) -> Option<String> {
+    match pck_field {
+        PromptCacheKeyField::Present(value) | PromptCacheKeyField::NonReplaceable(Some(value)) => {
+            return Some(value.clone());
+        }
+        PromptCacheKeyField::Missing
+        | PromptCacheKeyField::Replaceable(_)
+        | PromptCacheKeyField::NonReplaceable(None) => {}
+    }
+    if let Some(value) = extract_existing_from_headers(headers, options.extra_headers) {
+        return Some(value);
+    }
+    if let Some(value) = nested_session_id(fields, "client_metadata") {
+        return Some(value);
+    }
+    nested_session_id(fields, "metadata")
+}
+
+/// 仅从请求头按优先级提取既有标识：`session-id` → 别名头 → 配置的额外粘性头
+fn extract_existing_from_headers(
+    headers: &[MiddlewareHeader],
+    extra_headers: &[String],
+) -> Option<String> {
+    if let Some(value) = first_non_empty_header(headers, "session-id") {
+        return Some(value);
+    }
+    for alias in HEADER_ALIASES {
+        if let Some(value) = first_non_empty_header(headers, alias) {
+            return Some(value);
+        }
+    }
+    for extra in extra_headers {
+        if let Some(value) = first_non_empty_header(headers, extra) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// 若既有标识符合安全 HTTP 头值要求则保留原值，否则改为其 SHA-256 派生的 RFC 4122 v5 UUID
+fn normalize_for_header(value: &str) -> String {
+    if is_safe_header_value(value) {
+        return value.to_owned();
+    }
+    let mut hasher = Sha256::new();
+    feed_field(&mut hasher, b"domain", DOMAIN_EXISTING_NORMALIZE);
+    feed_field(&mut hasher, b"existing", value.as_bytes());
+    format_uuid_v5(hasher.finalize().into())
+}
+
 fn derive_deterministic_key(
     headers: &[MiddlewareHeader],
-    body: &Map<String, Value>,
+    fields: &Fields<'_>,
     context: DerivationContext<'_>,
 ) -> Result<String, SkipReason> {
-    if body
-        .get("previous_response_id")
-        .and_then(Value::as_str)
+    if raw_string_field(fields, "previous_response_id")
         .is_some_and(|value| !value.trim().is_empty())
     {
         return Err(SkipReason::PreviousResponseId);
@@ -201,12 +330,15 @@ fn derive_deterministic_key(
     let caller_id = resolve_caller_identity(context.client_key_id, headers)
         .ok_or(SkipReason::NoCallerIdentity)?;
 
-    let instructions = body
-        .get("instructions")
-        .and_then(Value::as_str)
+    let instructions_owned = raw_string_field(fields, "instructions");
+    let instructions = instructions_owned
+        .as_deref()
         .map(|text| truncate_utf8(text, MAXIMUM_PREFIX_BYTES))
         .unwrap_or("");
-    let first_user = extract_first_user_text(body.get("input"));
+    let input_value = fields
+        .last("input")
+        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+    let first_user = extract_first_user_text(input_value.as_ref());
     if instructions.trim().is_empty() && first_user.trim().is_empty() {
         return Err(SkipReason::NoAnchor);
     }
@@ -219,9 +351,9 @@ fn derive_deterministic_key(
             context.provider.trim()
         }
     };
-    let model = body
-        .get("model")
-        .and_then(Value::as_str)
+    let body_model = raw_string_field(fields, "model");
+    let model = body_model
+        .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .or_else(|| {
@@ -261,10 +393,9 @@ fn resolve_caller_identity<'a>(
     if !trimmed.is_empty() {
         return Some(CallerIdentity::ClientKey(trimmed));
     }
-    let auth = headers
-        .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("authorization"))
-        .map(|header| header.value.trim_ascii())
+    let auth = header_values(headers, "authorization")
+        .next()
+        .map(<[u8]>::trim_ascii)
         .filter(|value| !value.is_empty())?;
     let digest: [u8; 32] = Sha256::digest(auth).into();
     Some(CallerIdentity::AuthorizationDigest(digest))
@@ -326,14 +457,6 @@ fn extract_message_content(content: Option<&Value>) -> String {
     }
 }
 
-fn should_inject_body_key(body: &Map<String, Value>) -> bool {
-    match body.get("prompt_cache_key") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(value)) => value.trim().is_empty(),
-        _ => false,
-    }
-}
-
 fn collect_missing_headers(
     existing_headers: &[MiddlewareHeader],
     key: &str,
@@ -365,30 +488,24 @@ fn collect_missing_headers(
     additions
 }
 
-fn has_non_empty_header(headers: &[MiddlewareHeader], name: &str) -> bool {
-    headers.iter().any(|header| {
-        header.name.eq_ignore_ascii_case(name) && !header.value.trim_ascii().is_empty()
-    })
-}
-
 fn first_non_empty_header(headers: &[MiddlewareHeader], name: &str) -> Option<String> {
-    headers.iter().find_map(|header| {
-        if !header.name.eq_ignore_ascii_case(name) {
-            return None;
-        }
-        let text = std::str::from_utf8(&header.value).ok()?.trim();
-        (!text.is_empty() && text.len() <= MAXIMUM_EXISTING_KEY_BYTES).then(|| text.to_owned())
+    header_values(headers, name).find_map(|value| {
+        let text = std::str::from_utf8(value).ok()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
     })
 }
 
-fn non_empty_body_string(value: Option<&Value>) -> Option<String> {
-    let text = value?.as_str()?.trim();
-    (!text.is_empty() && text.len() <= MAXIMUM_EXISTING_KEY_BYTES).then(|| text.to_owned())
+fn raw_string_field(fields: &Fields<'_>, name: &str) -> Option<String> {
+    let raw = fields.last(name)?;
+    serde_json::from_str::<String>(raw.get()).ok()
 }
 
-fn nested_session_id(body: &Map<String, Value>, container: &str) -> Option<String> {
-    let object = body.get(container)?.as_object()?;
-    non_empty_body_string(object.get("session_id"))
+fn nested_session_id(fields: &Fields<'_>, container: &str) -> Option<String> {
+    let raw = fields.last(container)?;
+    let nested = Fields::parse(raw.get()).ok()?;
+    let value = raw_string_field(&nested, "session_id")?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> &str {

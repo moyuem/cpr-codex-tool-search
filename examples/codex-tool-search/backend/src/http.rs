@@ -130,17 +130,25 @@ impl CatalogCall {
 }
 
 fn is_codex_catalog_uri(uri: &str) -> bool {
-    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
-    // 正常为相对路径；代理形式的绝对 URI 只取路径部分
-    let path = path
-        .split_once("://")
-        .and_then(|(_, rest)| rest.find('/').map(|start| &rest[start..]))
-        .unwrap_or(path);
+    let (path, query) = uri_path_and_query(uri);
     let mut versions = url::form_urlencoded::parse(query.as_bytes())
         .filter_map(|(name, value)| (name == "client_version").then_some(value));
     // 重复参数由宿主拒绝，插件不猜测取值
     path == "/v1/models"
         && matches!((versions.next(), versions.next()), (Some(value), None) if !value.trim().is_empty())
+}
+
+/// 剥离片段、查询与绝对 URI 的主机部分，返回 `(path, query)`
+pub(crate) fn uri_path_and_query(uri: &str) -> (&str, &str) {
+    let without_fragment = uri.split_once('#').map_or(uri, |(before, _)| before);
+    let (raw_path, query) = without_fragment
+        .split_once('?')
+        .unwrap_or((without_fragment, ""));
+    let path = match raw_path.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("", |start| &rest[start..]),
+        None => raw_path,
+    };
+    (path, query)
 }
 
 fn mappings(settings: &Value) -> Option<Mappings> {
@@ -152,25 +160,76 @@ fn mappings(settings: &Value) -> Option<Mappings> {
         .collect::<Option<BTreeMap<_, _>>>()
 }
 
-fn headers<'a>(headers: &'a [MiddlewareHeader], name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+pub(crate) fn headers<'a>(
+    headers: &'a [MiddlewareHeader],
+    name: &'a str,
+) -> impl Iterator<Item = &'a [u8]> {
     headers
         .iter()
         .filter(move |header| header.name.eq_ignore_ascii_case(name))
         .map(|header| header.value.as_slice())
 }
 
-/// 单值 application/json，且没有内容编码
-pub(crate) fn is_plain_json(list: &[MiddlewareHeader]) -> bool {
-    let mut types = headers(list, "content-type");
-    let json = matches!((types.next(), types.next()), (Some(value), None)
-        if value
-            .split(|byte| *byte == b';')
-            .next()
-            .is_some_and(|media| media.trim_ascii().eq_ignore_ascii_case(b"application/json")));
-    json && headers(list, "content-encoding").all(|value| {
+pub(crate) fn has_non_empty_header(headers: &[MiddlewareHeader], name: &str) -> bool {
+    self::headers(headers, name).any(|value| !value.trim_ascii().is_empty())
+}
+
+pub(crate) fn is_identity_encoding(list: &[MiddlewareHeader]) -> bool {
+    headers(list, "content-encoding").all(|value| {
         let value = value.trim_ascii();
         value.is_empty() || value.eq_ignore_ascii_case(b"identity")
     })
+}
+
+pub(crate) fn has_json_content_type(list: &[MiddlewareHeader]) -> bool {
+    let mut types = headers(list, "content-type");
+    matches!((types.next(), types.next()), (Some(value), None)
+        if value
+            .split(|byte| *byte == b';')
+            .next()
+            .is_some_and(|media| media.trim_ascii().eq_ignore_ascii_case(b"application/json")))
+}
+
+/// 单值 application/json，且没有内容编码
+pub(crate) fn is_plain_json(list: &[MiddlewareHeader]) -> bool {
+    has_json_content_type(list) && is_identity_encoding(list)
+}
+
+pub(crate) fn has_oversized_content_length(
+    list: &[MiddlewareHeader],
+    maximum_bytes: usize,
+) -> bool {
+    headers(list, "content-length").any(|value| {
+        std::str::from_utf8(value)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .is_some_and(|length| length > maximum_bytes as u64)
+    })
+}
+
+/// 正文已改动时：就地更新首个 `Content-Length`、去重多余长度头，并移除已失效的摘要/校验头
+pub(crate) fn update_modified_body_headers(
+    list: &mut Vec<MiddlewareHeader>,
+    body_len: usize,
+    strip_etag: bool,
+) {
+    const STALE_DIGESTS: [&str; 4] = ["digest", "content-digest", "repr-digest", "content-md5"];
+    let mut updated_length = Some(body_len.to_string().into_bytes());
+    list.retain_mut(|header| {
+        if header.name.eq_ignore_ascii_case("content-length") {
+            if let Some(new_length) = updated_length.take() {
+                header.value = new_length;
+                return true;
+            }
+            return false;
+        }
+        if strip_etag && header.name.eq_ignore_ascii_case("etag") {
+            return false;
+        }
+        !STALE_DIGESTS
+            .iter()
+            .any(|stale| header.name.eq_ignore_ascii_case(stale))
+    });
 }
 
 /// 交还宿主的响应；默认保留下游响应关联，正文可为原句柄、完整字节或续接流
@@ -204,13 +263,7 @@ impl CatalogReply {
         let wire::Body::Handle { handle } = &self.response.body else {
             return None;
         };
-        let oversized = headers(&self.response.headers, "content-length").any(|value| {
-            std::str::from_utf8(value)
-                .ok()
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .is_some_and(|length| length > MAXIMUM_BODY_BYTES as u64)
-        });
-        if oversized {
+        if has_oversized_content_length(&self.response.headers, MAXIMUM_BODY_BYTES) {
             return None;
         }
         let deadline = Instant::now()
@@ -227,9 +280,16 @@ impl CatalogReply {
             };
             match read {
                 Ok(Some(BodyFrame::Data(data))) => {
+                    if data.is_empty() {
+                        continue;
+                    }
                     length += data.len();
-                    for part in data.chunks(READ_BYTES) {
-                        frames.push_back(BodyFrame::Data(part.to_vec()));
+                    if data.len() <= READ_BYTES {
+                        frames.push_back(BodyFrame::Data(data));
+                    } else {
+                        for part in data.chunks(READ_BYTES) {
+                            frames.push_back(BodyFrame::Data(part.to_vec()));
+                        }
                     }
                     if length > MAXIMUM_BODY_BYTES {
                         break Tail::Continue(reader);
@@ -266,23 +326,7 @@ impl CatalogReply {
     /// 正文已改动，修正长度并移除不再成立的校验值；缓存隔离策略保持不变
     #[must_use]
     pub fn with_corrected(mut self, body: Vec<u8>) -> Self {
-        const STALE: [&str; 5] = [
-            "etag",
-            "digest",
-            "content-digest",
-            "repr-digest",
-            "content-md5",
-        ];
-        let mut measured = false;
-        self.response.headers.retain_mut(|header| {
-            if header.name.eq_ignore_ascii_case("content-length") {
-                header.value = body.len().to_string().into_bytes();
-                return !std::mem::replace(&mut measured, true);
-            }
-            !STALE
-                .iter()
-                .any(|stale| header.name.eq_ignore_ascii_case(stale))
-        });
+        update_modified_body_headers(&mut self.response.headers, body.len(), true);
         self.with_body(body)
     }
 

@@ -206,7 +206,13 @@ impl Service {
                 self.tracker.recover_completed(&completed, &call.host).await;
             }
             observation::Event::WebSocketResponse(event) => {
-                if self.config.usage_recovery_enabled && event.payload_included {
+                if self.config.usage_recovery_enabled
+                    && event.payload_included
+                    && (event.account_id.is_none()
+                        || self
+                            .config
+                            .usage_recovery_allows_account(event.account_id.as_deref()))
+                {
                     self.tracker.observe_websocket(
                         &event.request_id,
                         &event.protocol,
@@ -231,10 +237,10 @@ impl Service {
                 .await;
             return None;
         };
-        let candidates = catalog
+        let resolved: Vec<_> = catalog
             .entries()
             .iter()
-            .filter(|entry| {
+            .map(|entry| {
                 candidate(
                     &entry.slug,
                     entry.declared,
@@ -242,9 +248,9 @@ impl Service {
                     &request.mappings,
                     &self.config.excluded,
                 )
-                .is_some()
             })
-            .count();
+            .collect();
+        let candidates = resolved.iter().filter(|entry| entry.is_some()).count();
         // 没有需要核实的条目时不访问来源
         if candidates == 0 {
             return None;
@@ -257,15 +263,8 @@ impl Service {
                 .await
         };
         let evidence: Vec<&Evidence> = evidence.iter().map(AsRef::as_ref).collect();
-        let corrected = catalog.enable(|entry| {
-            candidate(
-                &entry.slug,
-                entry.declared,
-                entry.visibility,
-                &request.mappings,
-                &self.config.excluded,
-            )
-            .is_some_and(|candidate| {
+        let corrected = catalog.enable(|index, _| {
+            resolved[index].is_some_and(|candidate| {
                 candidate.supported(&evidence, &self.config.included, self.config.fallback_mode)
             })
         });

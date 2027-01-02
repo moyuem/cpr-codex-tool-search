@@ -1,6 +1,6 @@
 [package]
 name = "codex-proxy-plugin-tool-search"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -12,7 +12,7 @@ name = "tool_search"
 path = "tests/main.rs"
 
 [dependencies]
-gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "e110812fe1b6726459ce709ec11e7cb4f59c9643", features = ["io"] }
+gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "3ba32a0be4d941e073207a4a6a8064304f83c9de", features = ["io"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.150", features = ["raw_value"] }
 sha2 = "0.11.0"

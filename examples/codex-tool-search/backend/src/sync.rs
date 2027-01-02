@@ -237,7 +237,7 @@ impl Synchronizer {
                 .count("sources", total)
                 .count("succeeded", succeeded)
                 .count("models", models)
-                .elapsed(now - started),
+                .elapsed(now.saturating_duration_since(started)),
         );
         events
     }

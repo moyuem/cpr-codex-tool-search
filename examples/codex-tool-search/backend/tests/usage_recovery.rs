@@ -5,11 +5,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use codex_proxy_plugin_tool_search::{
-    app::plugin_with_clock, config::Config, usage_parse::UsageAccumulator,
-};
+use codex_proxy_plugin_tool_search::usage_parse::UsageAccumulator;
 use gateway_plugin_sdk::{
-    CallContext, ErrorCode, Frame, Message, PluginFault, SendState, Stage,
+    ErrorCode, Frame, Message, PluginFault, SendState, Stage,
     call::{
         middleware::{
             AccountRelation, HANDLE_METHOD, MiddlewareBodyFrame, MiddlewareBodyFraming,
@@ -30,12 +28,11 @@ use gateway_plugin_sdk::{
             },
         },
     },
-    client::{PluginSession, SessionConfig, read_frame, write_frame},
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadHalf, WriteHalf};
 
-use crate::support::{host::hello, virtual_clock};
+use crate::support::rpc::RawSession;
 
 #[test]
 fn parses_responses_sse_and_ignores_non_terminal_overwrite() {
@@ -95,7 +92,7 @@ fn parses_chat_completions_anthropic_and_json_usage() {
         "event: message_start\n",
         "data: {\"type\":\"message_start\",\"message\":{\"usage\":{",
         "\"input_tokens\":100,\"cache_read_input_tokens\":400,",
-        "\"cache_creation_input_tokens\":50,\"output_tokens\":5}}}\n\n",
+        "\"cache_creation_input_tokens\":50,\"output_tokens\":5,\"service_tier\":\"standard\"}}}\n\n",
     );
     let delta_frame = concat!(
         "event: message_delta\n",
@@ -103,12 +100,17 @@ fn parses_chat_completions_anthropic_and_json_usage() {
     );
     anthropic.observe_sse_frame(start_frame.as_bytes());
     anthropic.observe_sse_frame(delta_frame.as_bytes());
+    // 终态 message_delta 之后到达的非终态事件不得覆盖已记录的终态用量
+    anthropic.observe_sse_frame(
+        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+    );
     let snap = anthropic.snapshot().unwrap();
     assert_eq!(snap.input_tokens, Some(550));
     assert_eq!(snap.cached_input_tokens, Some(400));
     assert_eq!(snap.cache_write_input_tokens, Some(50));
     assert_eq!(snap.output_tokens, Some(120));
     assert_eq!(snap.total_tokens, Some(670));
+    assert_eq!(snap.service_tier.as_deref(), Some("standard"));
 
     let mut json_doc = UsageAccumulator::new("openai");
     json_doc.observe_json_document(
@@ -118,6 +120,19 @@ fn parses_chat_completions_anthropic_and_json_usage() {
     assert_eq!(snap.input_tokens, Some(40));
     assert_eq!(snap.output_tokens, Some(10));
     assert_eq!(snap.total_tokens, Some(50));
+}
+
+#[test]
+fn ignores_null_and_empty_openai_usage_objects() {
+    let mut acc = UsageAccumulator::new("chat_completions");
+    for payload in [
+        &b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":null,\"completion_tokens\":null,\"total_tokens\":null}}\n\n"[..],
+        &b"data: {\"choices\":[],\"usage\":{\"input_tokens_details\":{},\"output_tokens_details\":{}}}\n\n"[..],
+        &b"data: {\"choices\":[],\"usage\":{}}\n\n"[..],
+    ] {
+        acc.observe_sse_frame(payload);
+        assert!(acc.snapshot().is_none());
+    }
 }
 
 #[derive(Default)]
@@ -131,40 +146,18 @@ struct MockHostState {
 }
 
 struct SessionHarness<R, W> {
-    reader: R,
-    writer: W,
-    next_id: u64,
+    rpc: RawSession<R, W>,
     state: Arc<Mutex<MockHostState>>,
 }
 
 type DuplexHarness = SessionHarness<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
 
 async fn start_session(configuration: Value) -> (DuplexHarness, Arc<Mutex<MockHostState>>) {
-    let (host, plugin) = tokio::io::duplex(2 * 1024 * 1024);
-    let (p_reader, p_writer) = tokio::io::split(plugin);
-    let clock = virtual_clock();
-    tokio::spawn(async move {
-        let session = PluginSession::accept(p_reader, p_writer, SessionConfig::default())
-            .await
-            .unwrap();
-        let config = Config::from_value(&session.handshake().configuration).unwrap();
-        session
-            .run(plugin_with_clock(config, clock).unwrap())
-            .await
-            .unwrap();
-    });
-    let (mut h_reader, mut h_writer) = tokio::io::split(host);
-    write_frame(&mut h_writer, &hello(configuration))
-        .await
-        .unwrap();
-    let ready = read_frame(&mut h_reader).await.unwrap();
-    assert!(matches!(ready.message, Message::Ready { .. }));
+    let rpc = RawSession::start(configuration).await;
     let state = Arc::new(Mutex::new(MockHostState::default()));
     (
         SessionHarness {
-            reader: h_reader,
-            writer: h_writer,
-            next_id: 1,
+            rpc,
             state: Arc::clone(&state),
         },
         state,
@@ -182,8 +175,25 @@ where
         protocol: &str,
         sse_frames: Vec<Vec<u8>>,
     ) -> (MiddlewareResponseHead, Vec<Vec<u8>>) {
-        let call_id = self.next_id;
-        self.next_id += 2;
+        self.run_request(
+            request_id,
+            protocol,
+            "generate",
+            MiddlewareBodyFraming::SseEvent,
+            sse_frames,
+        )
+        .await
+    }
+
+    async fn run_request(
+        &mut self,
+        request_id: &str,
+        protocol: &str,
+        operation: &str,
+        framing: MiddlewareBodyFraming,
+        frames: Vec<Vec<u8>>,
+    ) -> (MiddlewareResponseHead, Vec<Vec<u8>>) {
+        let call_id = self.rpc.next_call_id();
         let head = MiddlewareRequestHead {
             body_omitted: true,
             settings_sources: json!({}),
@@ -193,59 +203,50 @@ where
             account_group_ids: Vec::new(),
             mount: MiddlewareMount::Request,
             attempt_index: None,
-            operation: "generate".to_owned(),
+            operation: operation.to_owned(),
             protocol: protocol.to_owned(),
             endpoint: "/v1/responses".to_owned(),
-            transport: MiddlewareTransport::HttpSse,
+            transport: if framing == MiddlewareBodyFraming::SseEvent {
+                MiddlewareTransport::HttpSse
+            } else {
+                MiddlewareTransport::HttpJson
+            },
             provider: None,
             model: None,
             account_id: None,
             account_relation: AccountRelation::Unknown,
             headers: Vec::new(),
         };
-        write_frame(
-            &mut self.writer,
-            &Frame::control(Message::Call {
+        let context = RawSession::<R, W>::call_context(
+            call_id,
+            Stage::Request,
+            30_000,
+            true,
+            request_id.to_owned(),
+        );
+        self.rpc
+            .send(&Frame::control(Message::Call {
                 id: call_id,
                 method: HANDLE_METHOD.to_owned(),
-                context: CallContext {
-                    request: None,
-                    call_id,
-                    instance_id: "test-instance".to_owned(),
-                    generation: 1,
-                    incarnation: "test-session".to_owned(),
-                    stage: Stage::Request,
-                    timeout_ms: 30_000,
-                    resource_stream: true,
-                    resource_scope_id: format!("scope-{call_id}"),
-                    request_id: Some(request_id.to_owned()),
-                    attempt_id: None,
-                    account_id: None,
-                    credential_revision: None,
-                },
+                context,
                 params: serde_json::to_value(head).unwrap(),
-            }),
-        )
-        .await
-        .unwrap();
-        write_frame(
-            &mut self.writer,
-            &Frame::control(Message::Credit {
+            }))
+            .await;
+        self.rpc
+            .send(&Frame::control(Message::Credit {
                 id: call_id,
                 bytes: 1024 * 1024,
                 frames: 64,
-            }),
-        )
-        .await
-        .unwrap();
+            }))
+            .await;
 
-        let mut remaining: VecDeque<Vec<u8>> = sse_frames.into();
+        let mut remaining: VecDeque<Vec<u8>> = frames.into();
         let mut source_id = 0_u64;
         let mut response_head = None;
         let mut delivered = Vec::new();
         let mut pending_event = Vec::new();
         loop {
-            let frame = read_frame(&mut self.reader).await.unwrap();
+            let frame = self.rpc.recv().await;
             match frame.message {
                 Message::Callback {
                     id, method, params, ..
@@ -259,18 +260,12 @@ where
                             headers: Vec::new(),
                             body: Some(MiddlewareBodyHandle {
                                 handle: format!("body-{call_id}"),
-                                framing: MiddlewareBodyFraming::SseEvent,
+                                framing,
                             }),
                         };
-                        write_frame(
-                            &mut self.writer,
-                            &Frame::control(Message::Result {
-                                id,
-                                result: serde_json::to_value(reply).unwrap(),
-                            }),
-                        )
-                        .await
-                        .unwrap();
+                        self.rpc
+                            .reply_ok(id, serde_json::to_value(reply).unwrap(), Vec::new())
+                            .await;
                     }
                     "host.middleware.body_read" => {
                         let _read: MiddlewareBodyRead = serde_json::from_value(params).unwrap();
@@ -279,63 +274,33 @@ where
                             source_id += 1;
                             let terminal = remaining.is_empty();
                             let result = MiddlewareBodyReadResult {
-                                framing: MiddlewareBodyFraming::SseEvent,
+                                framing,
                                 source_id,
                                 eof: false,
                                 terminal,
                             };
-                            write_frame(
-                                &mut self.writer,
-                                &Frame {
-                                    message: Message::Result {
-                                        id,
-                                        result: serde_json::to_value(result).unwrap(),
-                                    },
-                                    payload,
-                                },
-                            )
-                            .await
-                            .unwrap();
+                            self.rpc
+                                .reply_ok(id, serde_json::to_value(result).unwrap(), payload)
+                                .await;
                         } else {
                             let result = MiddlewareBodyReadResult {
-                                framing: MiddlewareBodyFraming::SseEvent,
+                                framing,
                                 source_id: 0,
                                 eof: true,
                                 terminal: false,
                             };
-                            write_frame(
-                                &mut self.writer,
-                                &Frame::control(Message::Result {
-                                    id,
-                                    result: serde_json::to_value(result).unwrap(),
-                                }),
-                            )
-                            .await
-                            .unwrap();
+                            self.rpc
+                                .reply_ok(id, serde_json::to_value(result).unwrap(), Vec::new())
+                                .await;
                         }
                     }
                     "host.middleware.body_close" => {
-                        write_frame(
-                            &mut self.writer,
-                            &Frame::control(Message::Result {
-                                id,
-                                result: json!({}),
-                            }),
-                        )
-                        .await
-                        .unwrap();
+                        self.rpc.reply_ok(id, json!({}), Vec::new()).await;
                     }
                     other => self.handle_service_or_log(id, other, params).await,
                 },
                 Message::Suspend { .. } | Message::CallbackConsumed { .. } => {}
-                Message::Resume { id, epoch } => {
-                    write_frame(
-                        &mut self.writer,
-                        &Frame::control(Message::Resumed { id, epoch }),
-                    )
-                    .await
-                    .unwrap();
-                }
+                Message::Resume { id, epoch } => self.rpc.reply_resumed(id, epoch).await,
                 Message::Result { id, result } if id == call_id => {
                     response_head = Some(serde_json::from_value(result).unwrap());
                 }
@@ -361,53 +326,34 @@ where
     }
 
     async fn send_observe(&mut self, event: ObservationEvent, payload: Vec<u8>) {
-        let call_id = self.next_id;
-        self.next_id += 2;
-        let request_id = event.request_id().to_owned();
-        write_frame(
-            &mut self.writer,
-            &Frame {
+        let call_id = self.rpc.next_call_id();
+        let context = RawSession::<R, W>::call_context(
+            call_id,
+            Stage::Observation,
+            2_000,
+            false,
+            event.request_id().to_owned(),
+        );
+        self.rpc
+            .send(&Frame {
                 message: Message::Call {
                     id: call_id,
                     method: "observer.observe".to_owned(),
-                    context: CallContext {
-                        request: None,
-                        call_id,
-                        instance_id: "test-instance".to_owned(),
-                        generation: 1,
-                        incarnation: "test-session".to_owned(),
-                        stage: Stage::Observation,
-                        timeout_ms: 2_000,
-                        resource_stream: false,
-                        resource_scope_id: format!("scope-{call_id}"),
-                        request_id: Some(request_id),
-                        attempt_id: None,
-                        account_id: None,
-                        credential_revision: None,
-                    },
+                    context,
                     params: serde_json::to_value(event).unwrap(),
                 },
                 payload,
-            },
-        )
-        .await
-        .unwrap();
+            })
+            .await;
 
         loop {
-            let frame = read_frame(&mut self.reader).await.unwrap();
+            let frame = self.rpc.recv().await;
             match frame.message {
                 Message::Callback {
                     id, method, params, ..
                 } => self.handle_service_or_log(id, &method, params).await,
                 Message::Suspend { .. } | Message::CallbackConsumed { .. } => {}
-                Message::Resume { id, epoch } => {
-                    write_frame(
-                        &mut self.writer,
-                        &Frame::control(Message::Resumed { id, epoch }),
-                    )
-                    .await
-                    .unwrap();
-                }
+                Message::Resume { id, epoch } => self.rpc.reply_resumed(id, epoch).await,
                 Message::Result { id, .. } if id == call_id => return,
                 Message::Error { id, error } if id == call_id => {
                     panic!("unexpected observer error: {error:?}");
@@ -483,47 +429,30 @@ where
                         details: None,
                     }),
                 };
-                write_frame(
-                    &mut self.writer,
-                    &Frame::control(Message::Result {
-                        id,
-                        result: serde_json::to_value(response).unwrap(),
-                    }),
-                )
-                .await
-                .unwrap();
+                self.rpc
+                    .reply_ok(id, serde_json::to_value(response).unwrap(), Vec::new())
+                    .await;
             }
             "host.log" => {
                 self.state.lock().unwrap().logs.push((
                     params["event"].as_str().unwrap().to_owned(),
                     params["fields"].clone(),
                 ));
-                write_frame(
-                    &mut self.writer,
-                    &Frame::control(Message::Result {
-                        id,
-                        result: json!({ "recorded": true }),
-                    }),
-                )
-                .await
-                .unwrap();
+                self.rpc.reply_log_recorded(id).await;
             }
             other => {
-                write_frame(
-                    &mut self.writer,
-                    &Frame::control(Message::Error {
+                self.rpc
+                    .reply_error(
                         id,
-                        error: PluginFault::new(ErrorCode::Unsupported, format!("unknown {other}")),
-                    }),
-                )
-                .await
-                .unwrap();
+                        PluginFault::new(ErrorCode::Unsupported, format!("unknown {other}")),
+                    )
+                    .await;
             }
         }
     }
 
-    async fn shutdown(mut self) {
-        let _ = write_frame(&mut self.writer, &Frame::control(Message::Shutdown)).await;
+    async fn shutdown(self) {
+        self.rpc.shutdown().await;
     }
 }
 
@@ -789,4 +718,73 @@ async fn account_filter_and_websocket_observation_work_end_to_end() {
     assert_eq!(id, "req-ws");
     assert_eq!(tokens.as_ref().unwrap().total_tokens, Some(UsageCount(690)));
     assert_eq!(cost, &None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovers_json_document_and_skips_query_operation_and_rejected_outcome() {
+    let (mut harness, state) = start_session(json!({
+        "usageRecoveryPricing": false,
+    }))
+    .await;
+
+    // 1. JsonDocument 帧端到端恢复
+    let json_payload = br#"{"id":"resp_json","usage":{"input_tokens":88,"output_tokens":12}}"#;
+    let (head, delivered) = harness
+        .run_request(
+            "req-json-doc",
+            "openai",
+            "generate",
+            MiddlewareBodyFraming::JsonDocument,
+            vec![json_payload.to_vec()],
+        )
+        .await;
+    assert!(matches!(
+        head.body,
+        MiddlewareResponseBody::Stream {
+            framing: MiddlewareBodyFraming::JsonDocument
+        }
+    ));
+    assert_eq!(delivered, vec![json_payload.to_vec()]);
+    harness
+        .send_observe(
+            completed_event("req-json-doc", "acct-1", missing_host_usage()),
+            Vec::new(),
+        )
+        .await;
+
+    // 2. operation == "query" 直接透传，不读取正文
+    let before_reads = state.lock().unwrap().body_read_count;
+    let (query_head, _) = harness
+        .run_request(
+            "req-query",
+            "openai",
+            "query",
+            MiddlewareBodyFraming::JsonDocument,
+            vec![json_payload.to_vec()],
+        )
+        .await;
+    assert!(matches!(
+        query_head.body,
+        MiddlewareResponseBody::PassThrough { .. }
+    ));
+    assert_eq!(state.lock().unwrap().body_read_count, before_reads);
+
+    // 3. RequestOutcome::Rejected 丢弃缓存且不补写
+    let _ = harness
+        .run_request_sse("req-rejected", "openai", sample_sse_frames())
+        .await;
+    let mut rejected = completed_event("req-rejected", "acct-1", missing_host_usage());
+    if let ObservationEvent::RequestCompleted(ref mut done) = rejected {
+        done.terminal.outcome = RequestOutcome::Rejected;
+    }
+    harness.send_observe(rejected, Vec::new()).await;
+
+    harness.shutdown().await;
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.write_calls.len(), 1);
+    let UsageRecordChange::Update { id, tokens, .. } = &guard.write_calls[0].changes[0] else {
+        panic!("expected Update");
+    };
+    assert_eq!(id, "req-json-doc");
+    assert_eq!(tokens.as_ref().unwrap().total_tokens, Some(UsageCount(100)));
 }

@@ -15,9 +15,8 @@ use gateway_plugin_sdk::{
         middleware::MiddlewareBodyFraming,
         observation::{RequestCompleted, RequestOutcome, RequestUsage},
         services::usage::{
-            EvaluatePricing, EvaluateUsagePricing, UsageCost, UsagePriceSelection,
-            UsagePricingInput, UsagePricingResult, UsageRecordChange, WriteRecords,
-            WriteUsageRecords,
+            EvaluateUsagePricing, UsageCost, UsagePriceSelection, UsagePricingInput,
+            UsagePricingResult, UsageRecordChange, UsageTokens, WriteUsageRecords,
         },
     },
     client::HostClient,
@@ -218,6 +217,15 @@ impl UsageTracker {
         request_id: &str,
         host: &HostClient,
     ) -> Option<CapturedUsage> {
+        let limit = host
+            .remaining_budget()
+            .map_or(STREAM_SETTLE_WAIT, |remaining| {
+                STREAM_SETTLE_WAIT.min(remaining / 4)
+            });
+        self.take_with_settle(request_id, limit).await
+    }
+
+    async fn take_with_settle(&self, request_id: &str, limit: Duration) -> Option<CapturedUsage> {
         let wait = {
             let mut state = self.lock();
             let entry = state.entries.get(request_id)?;
@@ -229,13 +237,22 @@ impl UsageTracker {
             }
             Arc::clone(&entry.done_notify)
         };
-        let limit = host
-            .remaining_budget()
-            .map_or(STREAM_SETTLE_WAIT, |remaining| {
-                STREAM_SETTLE_WAIT.min(remaining / 4)
-            });
+        let notified = wait.notified();
+        tokio::pin!(notified);
+        // 先注册等待者再二次核对状态，消除与 finish_stream::notify_waiters() 之间的丢唤醒竞态
+        notified.as_mut().enable();
+        {
+            let mut state = self.lock();
+            let entry = state.entries.get(request_id)?;
+            if entry.accumulator.has_terminal_usage() || entry.in_flight == 0 {
+                return state
+                    .entries
+                    .remove(request_id)
+                    .and_then(|entry| entry.accumulator.snapshot());
+            }
+        }
         if !limit.is_zero() {
-            let _ = timeout(limit, wait.notified()).await;
+            let _ = timeout(limit, notified).await;
         }
         self.lock()
             .entries
@@ -247,7 +264,7 @@ impl UsageTracker {
         &self,
         completed: &RequestCompleted,
         captured: &CapturedUsage,
-        tokens: &gateway_plugin_sdk::call::services::usage::UsageTokens,
+        tokens: &UsageTokens,
         host: &HostClient,
     ) -> Option<UsageCost> {
         if !self.config.usage_recovery_pricing || !captured.pricing_sane() {
@@ -275,8 +292,7 @@ impl UsageTracker {
         if budget.is_zero() {
             return None;
         }
-        let Ok(Ok(evaluation)) = timeout(budget, host.service::<EvaluatePricing>(input)).await
-        else {
+        let Ok(Ok(evaluation)) = timeout(budget, host.usage().evaluate_pricing(input)).await else {
             return None;
         };
         evaluation.items.into_iter().find_map(|item| match item {
@@ -288,7 +304,7 @@ impl UsageTracker {
     async fn write_record(
         &self,
         request_id: &str,
-        tokens: gateway_plugin_sdk::call::services::usage::UsageTokens,
+        tokens: UsageTokens,
         cost: Option<UsageCost>,
         host: &HostClient,
     ) -> bool {
@@ -304,7 +320,7 @@ impl UsageTracker {
             if budget.is_zero() {
                 return false;
             }
-            match timeout(budget, host.service::<WriteRecords>(request.clone())).await {
+            match timeout(budget, host.usage().write_records(request.clone())).await {
                 Ok(Ok(result)) => {
                     return result.changed_ids.iter().any(|id| id == request_id);
                 }
@@ -326,7 +342,25 @@ impl UsageTracker {
 
 impl TrackerState {
     fn sweep(&mut self, now: Instant) {
-        while let Some((_, created_at)) = self.order.front() {
+        // 先清理队首已失效墓碑，防止稳定流量下 order 在 CAPTURE_TTL 内持续膨胀
+        while let Some((id, created_at)) = self.order.front() {
+            let live = self
+                .entries
+                .get(id)
+                .is_some_and(|entry| entry.created_at == *created_at);
+            if live {
+                break;
+            }
+            self.order.pop_front();
+        }
+
+        // 清理过期或超出容量的已完成条目；仍在途的条目放回队尾以免丢失回收跟踪
+        let mut scanned = 0;
+        let max_scan = self.order.len();
+        while scanned < max_scan {
+            let Some((_, created_at)) = self.order.front() else {
+                break;
+            };
             let expired = now.saturating_duration_since(*created_at) >= CAPTURE_TTL;
             let overflow = self.entries.len() >= MAX_TRACKED_REQUESTS;
             if !expired && !overflow {
@@ -335,12 +369,15 @@ impl TrackerState {
             let Some((id, created_at)) = self.order.pop_front() else {
                 break;
             };
-            if self
-                .entries
-                .get(&id)
-                .is_some_and(|entry| entry.created_at == created_at && entry.in_flight == 0)
-            {
-                self.entries.remove(&id);
+            scanned += 1;
+            match self.entries.get(&id) {
+                Some(entry) if entry.created_at == created_at && entry.in_flight == 0 => {
+                    self.entries.remove(&id);
+                }
+                Some(entry) if entry.created_at == created_at => {
+                    self.order.push_back((id, created_at));
+                }
+                _ => {}
             }
         }
     }
@@ -355,4 +392,77 @@ fn service_budget(host: &HostClient) -> Duration {
         .map_or(SERVICE_CALL_TIMEOUT, |remaining| {
             SERVICE_CALL_TIMEOUT.min(remaining.saturating_sub(Duration::from_millis(200)))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn test_tracker() -> Arc<UsageTracker> {
+        let config = Config::from_value(&json!({})).unwrap();
+        Arc::new(UsageTracker::new(Arc::new(config)))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sweep_prunes_tombstones_and_retains_in_flight_entries_until_finished() {
+        let tracker = test_tracker();
+        // 1. 稳定流量下完成并移除的条目不应在 order 中留下无限墓碑
+        for index in 0..32 {
+            let id = format!("done-{index}");
+            let guard = tracker.begin_stream(&id, "openai");
+            drop(guard);
+            tracker.discard(&id);
+        }
+        {
+            let mut state = tracker.lock();
+            state.sweep(Instant::now());
+            assert!(state.entries.is_empty());
+            assert!(state.order.is_empty());
+        }
+
+        // 2. 仍在途的条目超过 TTL 时保留在 entries 与 order 中，流结束后可被正常回收
+        let live_guard = tracker.begin_stream("still-in-flight", "openai");
+        tokio::time::advance(CAPTURE_TTL + Duration::from_secs(10)).await;
+        {
+            let mut state = tracker.lock();
+            state.sweep(Instant::now());
+            assert!(state.entries.contains_key("still-in-flight"));
+            assert_eq!(state.order.len(), 1);
+        }
+        drop(live_guard);
+        {
+            let mut state = tracker.lock();
+            state.sweep(Instant::now());
+            assert!(!state.entries.contains_key("still-in-flight"));
+            assert!(state.order.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn take_with_settle_wakes_immediately_when_stream_finishes() {
+        let tracker = test_tracker();
+        let guard = tracker.begin_stream("req-settle", "openai");
+        tracker.observe_frame(
+            "req-settle",
+            MiddlewareBodyFraming::JsonDocument,
+            br#"{"usage":{"input_tokens":12,"output_tokens":3}}"#,
+        );
+        let started = Instant::now();
+        let waiter = {
+            let tracker = Arc::clone(&tracker);
+            tokio::spawn(async move {
+                tracker
+                    .take_with_settle("req-settle", STREAM_SETTLE_WAIT)
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        drop(guard);
+        let captured = waiter.await.unwrap().unwrap();
+        assert_eq!(captured.input_tokens, Some(12));
+        assert_eq!(captured.output_tokens, Some(3));
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
 }

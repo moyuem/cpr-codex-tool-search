@@ -16,7 +16,7 @@ const FIELD: &str = "supports_search_tool";
 pub struct InvalidDocument;
 
 /// 按文本顺序保存键值，重复键不会被静默合并
-struct Fields<'a>(Vec<(String, &'a RawValue)>);
+pub(crate) struct Fields<'a>(pub(crate) Vec<(String, &'a RawValue)>);
 
 impl<'de: 'a, 'a> Deserialize<'de> for Fields<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -39,17 +39,26 @@ impl<'de: 'a, 'a> Deserialize<'de> for Fields<'a> {
 }
 
 impl<'a> Fields<'a> {
-    fn parse(text: &'a str) -> Result<Self, InvalidDocument> {
+    pub(crate) fn parse(text: &'a str) -> Result<Self, InvalidDocument> {
         serde_json::from_str(text).map_err(|_| InvalidDocument)
     }
 
     /// 键不存在返回 Ok(None)，重复出现返回错误
-    fn unique(&self, name: &str) -> Result<Option<&'a RawValue>, InvalidDocument> {
+    pub(crate) fn unique(&self, name: &str) -> Result<Option<&'a RawValue>, InvalidDocument> {
         let mut found = self.0.iter().filter(|(key, _)| key == name);
         match (found.next(), found.next()) {
             (value, None) => Ok(value.map(|(_, value)| *value)),
             _ => Err(InvalidDocument),
         }
+    }
+
+    /// 返回按文本顺序最后一个匹配该键的值
+    pub(crate) fn last(&self, name: &str) -> Option<&'a RawValue> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| *value)
     }
 }
 
@@ -106,27 +115,29 @@ impl<'a> Catalog<'a> {
 
     /// 将选中条目的声明改为 true，其余字节逐一保留；没有选中项时返回 None
     #[must_use]
-    pub fn enable(&self, mut selected: impl FnMut(&Entry) -> bool) -> Option<(Vec<u8>, usize)> {
-        let mut output = String::new();
+    pub fn enable(
+        &self,
+        mut selected: impl FnMut(usize, &Entry) -> bool,
+    ) -> Option<(Vec<u8>, usize)> {
+        let mut output: Option<String> = None;
         let mut copied = 0;
         let mut count = 0;
-        for entry in &self.entries {
-            if !entry.declared.correctable() || !selected(entry) {
+        for (index, entry) in self.entries.iter().enumerate() {
+            if !entry.declared.correctable() || !selected(index, entry) {
                 continue;
             }
-            output.push_str(&self.text[copied..entry.span.start]);
+            let buf = output.get_or_insert_with(|| String::with_capacity(self.text.len() + 64));
+            buf.push_str(&self.text[copied..entry.span.start]);
             if entry.span.is_empty() {
-                output.push_str(",\"");
-                output.push_str(FIELD);
-                output.push_str("\":");
+                buf.push_str(",\"");
+                buf.push_str(FIELD);
+                buf.push_str("\":");
             }
-            output.push_str("true");
+            buf.push_str("true");
             copied = entry.span.end;
             count += 1;
         }
-        if count == 0 {
-            return None;
-        }
+        let mut output = output?;
         output.push_str(&self.text[copied..]);
         Some((output.into_bytes(), count))
     }
@@ -170,8 +181,8 @@ impl Entry {
     }
 }
 
-/// RawValue 借用自同一份文本，由地址差得到其字节范围
-fn offset(document: &str, part: &str) -> Option<Range<usize>> {
+/// `RawValue` 借用自同一份文本，由地址差得到其字节范围
+pub(crate) fn offset(document: &str, part: &str) -> Option<Range<usize>> {
     let start = (part.as_ptr() as usize).checked_sub(document.as_ptr() as usize)?;
     let range = start..start.checked_add(part.len())?;
     (document.get(range.clone())? == part).then_some(range)

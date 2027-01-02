@@ -17,7 +17,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::{
     capability::{Declared, Evidence, Support},
     document::Catalog,
-    http::{MAXIMUM_BODY_BYTES, is_plain_json},
+    http::{MAXIMUM_BODY_BYTES, has_oversized_content_length, is_plain_json},
 };
 
 const EXPORT_PATH: &str = "/api/admin/accounts/models/catalog";
@@ -112,7 +112,8 @@ async fn account_states(
     let mut cursor = None;
     for _ in 0..MAXIMUM_ACCOUNT_PAGES {
         let page: AccountFactsPage = host
-            .account_facts(AccountFactsQuery {
+            .accounts()
+            .facts(AccountFactsQuery {
                 provider_id: Some(provider.to_owned()),
                 cursor,
                 limit: ACCOUNTS_PAGE,
@@ -163,7 +164,7 @@ pub async fn observe(
         ),
         body: HttpBody::empty(),
     };
-    let mut response = timeout_at(deadline, host.dispatch_http(request))
+    let mut response = timeout_at(deadline, host.admin().dispatch(request))
         .await
         .map_err(|_| Failure::TIMEOUT)?
         .map_err(|_| Failure::UNAVAILABLE)?;
@@ -180,7 +181,9 @@ async fn read(response: &mut HttpResponse) -> Result<Vec<u8>, Failure> {
     if response.status != 200 {
         return Err(Failure::from_status(response.status));
     }
-    if !is_plain_json(&response.headers) {
+    if !is_plain_json(&response.headers)
+        || has_oversized_content_length(&response.headers, MAXIMUM_BODY_BYTES)
+    {
         return Err(Failure::INVALID_DOCUMENT);
     }
     let mut body = Vec::new();
@@ -191,7 +194,7 @@ async fn read(response: &mut HttpResponse) -> Result<Vec<u8>, Failure> {
         .map_err(|_| Failure::UNAVAILABLE)?
     {
         if let HttpFrame::Data(data) = frame {
-            if body.len() + data.len() > MAXIMUM_BODY_BYTES {
+            if body.len().saturating_add(data.len()) > MAXIMUM_BODY_BYTES {
                 return Err(Failure::INVALID_DOCUMENT);
             }
             body.extend(data);

@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod host;
+pub mod rpc;
 pub mod world;
 
 use std::{sync::Arc, time::Duration};

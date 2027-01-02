@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use gateway_plugin_sdk::{
-    call::host::{LOG, LogLevel, LogRequest},
+    call::host::{LogLevel, LogRequest},
     client::HostClient,
 };
 use serde_json::{Value, json};
@@ -81,8 +81,6 @@ impl Event {
             level: self.level,
             fields: self.fields,
         };
-        if let Ok(params) = serde_json::to_value(request) {
-            let _ = tokio::time::timeout(TIMEOUT, host.call(LOG, params, Vec::new())).await;
-        }
+        let _ = tokio::time::timeout(TIMEOUT, host.logs().record(request)).await;
     }
 }
